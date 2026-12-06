@@ -6,7 +6,7 @@
 
 Rage of Mages · Rage of Mages II: Necromancer
 
-[**Play online**](https://rgc.zone/ports/allodsweb/) · [Build locally](#build-locally) · [Deploy](#deploy)
+[Build locally](#build-locally) · [Deploy](#deploy)
 
 [![WebAssembly build](https://github.com/Carter54git/Rage-of-Mages-1-2-ported-to-web/actions/workflows/web.yml/badge.svg)](https://github.com/Carter54git/Rage-of-Mages-1-2-ported-to-web/actions/workflows/web.yml)
 
