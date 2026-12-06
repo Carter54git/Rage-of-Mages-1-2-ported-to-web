@@ -1,0 +1,10 @@
+{
+  "al1": {
+    "required": ["main.res", "graphics.res", "scenario.res", "world.res", "movies.res"],
+    "optional": ["sfx.res", "speech.res", "patch.res", "rom.exe", "allods/music.res", "allods/video4.res", "allods/video8.res"]
+  },
+  "al2": {
+    "required": ["main.res", "graphics.res", "scenario.res", "world.res", "movies.res", "allods2.exe", "scenario.dll"],
+    "optional": ["sfx.res", "speech.res", "patch.res", "music.res", "video.res"]
+  }
+}

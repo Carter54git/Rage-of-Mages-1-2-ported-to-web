@@ -1,0 +1,11 @@
+/dist/
+/game-data/
+/assets/
+__pycache__/
+*.wasm
+*.res
+*.sav
+*.zip
+*.exe
+*.dll
+*.jpg

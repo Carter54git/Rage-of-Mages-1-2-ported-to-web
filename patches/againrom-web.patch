@@ -1,0 +1,1047 @@
+diff --git a/pkg/ui/ambientdev.go b/pkg/ui/ambientdev.go
+index 5fa04aae..18491543 100644
+--- a/pkg/ui/ambientdev.go
++++ b/pkg/ui/ambientdev.go
+@@ -98,10 +98,16 @@ func (d *ambientDevice) startLoopLocked(kind AmbientLoop, sample audio.Sample, p
+ 	if len(buf) < 4 || len(buf)%4 != 0 {
+ 		return
+ 	}
+-	loop := ebitenaudio.NewInfiniteLoop(bytes.NewReader(buf), int64(len(buf)))
+-	raw, err := d.ctx.NewPlayer(loop)
+-	if err != nil {
+-		return
++	var raw deviceStream
++	if browser, ok := d.ctx.(interface{ NewLoop([]byte) deviceStream }); ok {
++		raw = browser.NewLoop(buf)
++	} else {
++		loop := ebitenaudio.NewInfiniteLoop(bytes.NewReader(buf), int64(len(buf)))
++		var err error
++		raw, err = d.ctx.NewPlayer(loop)
++		if err != nil {
++			return
++		}
+ 	}
+ 	player := newDevicePlayer(raw)
+ 	duration := time.Duration(len(sample.PCM)) * time.Second / time.Duration(sample.Rate)
+diff --git a/pkg/ui/app.go b/pkg/ui/app.go
+index ba90e6ea..48cf0c4a 100644
+--- a/pkg/ui/app.go
++++ b/pkg/ui/app.go
+@@ -676,6 +676,8 @@ type App struct {
+ 	media                  mediaUI
+ 	cutsceneError          error
+ 	cutsceneCanvas         *ebiten.Image
++	cutsceneUploaded       *image.RGBA
++	townDialogueCanvas     townDialogueCanvasKey
+ 	cutsceneQueue          []string
+ 	cutsceneName           string
+ 	cutsceneDrain          bool
+@@ -4002,6 +4004,12 @@ func (a *App) composeScreen() (*image.RGBA, error) {
+ // uniformly. Mission screens alone expand their mission logical frame.
+ func (a *App) Draw(screen *ebiten.Image) {
+ 	defer a.captureScreenshot(screen)
++	if a.cutscene != nil || !a.flow.mapShowing() {
++		browserDialogueCursor(nil, image.Point{}, 0)
++	}
++	if a.flow.screen != ScreenTown {
++		a.townDialogueCanvas = townDialogueCanvasKey{}
++	}
+ 	if a.cutscene != nil {
+ 		a.drawCutscene(screen)
+ 		return
+@@ -4738,8 +4746,9 @@ func overlayTownDialogueWithPolicy(pix *image.RGBA, t TownScreen, state *dialogu
+ 	if !open || dialogue == nil {
+ 		return
+ 	}
+-	state.apply(pix, townDialogueShows(t))
+-	remap := state.plan(pix.Bounds(), townDialogueShows(t))
++	shows := townDialogueShows(t)
++	state.apply(pix, shows)
++	remap := state.plan(pix.Bounds(), shows)
+ 	remapCaptured(text.Captured()[:start], remap.rect, remap.table, remap.shows)
+ 	ox, oy := dialogueOrigin(dialogue)
+ 	art, body := townDialogueFrame(t)
+@@ -4784,6 +4793,11 @@ func ComposeTownScreenFrame(t TownScreen, msg string, animationFrame int) (*imag
+ 
+ func (a *App) drawTown() {
+ 	a.hasMenu = false // the canvas no longer holds a composed menu frame
++	key := a.townDialogueCanvasState()
++	if key.picture != nil && key == a.townDialogueCanvas {
++		return
++	}
++	a.townDialogueCanvas = townDialogueCanvasKey{}
+ 	a.fillCanvas(pickerBackground)
+ 
+ 	wideDialogueCapture := markCapture()
+@@ -4803,7 +4817,27 @@ func (a *App) drawTown() {
+ 	// always an upload of a composed picture.
+ 	if err == nil {
+ 		a.writeCanvas(pix)
++		a.townDialogueCanvas = key
++	}
++}
++
++type townDialogueCanvasKey struct {
++	canvas  *ebiten.Image
++	picture *image.RGBA
++	shows   uint64
++	message string
++	policy  DialogueBackdrop
++}
++
++func (a *App) townDialogueCanvasState() townDialogueCanvasKey {
++	if runtime.GOOS != "js" || a.flow.screen != ScreenTown || !atTownSquare(a.flow.town) || a.textSmoothingEnabled {
++		return townDialogueCanvasKey{}
++	}
++	picture, open := townDialogue(a.flow.town)
++	if !open || picture == nil {
++		return townDialogueCanvasKey{}
+ 	}
++	return townDialogueCanvasKey{a.canvas, picture, townDialogueShows(a.flow.town), a.townRoomMessage(), a.dialogueBackdrop.policy}
+ }
+ 
+ // SetTown installs the town screen the front-end shows between missions, and
+diff --git a/pkg/ui/browseraudio_js.go b/pkg/ui/browseraudio_js.go
+new file mode 100644
+index 00000000..80ec8bda
+--- /dev/null
++++ b/pkg/ui/browseraudio_js.go
+@@ -0,0 +1,122 @@
++package ui
++
++import (
++	"encoding/binary"
++	"fmt"
++	"io"
++	"syscall/js"
++	"time"
++
++	"againrom/pkg/audio"
++)
++
++func init() {
++	platformAudio = func() deviceOutput {
++		if web := js.Global().Get("againromAudio"); web.Truthy() && web.Call("available").Bool() {
++			return browserOutput{web}
++		}
++		return nil
++	}
++}
++
++type browserOutput struct{ js.Value }
++
++func (o browserOutput) stream(pcm []byte, channels int, repeat bool) *browserStream {
++	data := js.Global().Get("Uint8Array").New(len(pcm))
++	js.CopyBytesToJS(data, pcm)
++	return &browserStream{o.Call("create", data, channels, audio.DeviceRate, repeat)}
++}
++
++func (o browserOutput) NewPlayer(src io.Reader) (deviceStream, error) {
++	r, ok := src.(*deliveryReader)
++	if !ok {
++		return nil, fmt.Errorf("audio: unsupported browser stream")
++	}
++	pcm := make([]byte, len(r.sample.PCM)*2)
++	for i, value := range r.sample.PCM {
++		binary.LittleEndian.PutUint16(pcm[2*i:], uint16(value))
++	}
++	p := o.stream(pcm, 1, r.repeat)
++	p.setPlacement(r.placement)
++	return p, nil
++}
++
++func (o browserOutput) NewPlayerFromBytes(pcm []byte) deviceStream {
++	return o.stream(pcm, 2, false)
++}
++
++func (o browserOutput) NewLoop(pcm []byte) deviceStream {
++	return o.stream(pcm, 2, true)
++}
++
++func (o browserOutput) Cutscene(settings audio.Settings) CutsceneAudioDevice {
++	return &browserMovieAudio{output: o, gain: musicVolume(settings)}
++}
++
++type browserStream struct{ js.Value }
++
++func (p *browserStream) Play()                       { p.Call("play") }
++func (p *browserStream) Pause()                      { p.Call("pause") }
++func (p *browserStream) PauseAndStopReading()        { p.Call("close") }
++func (p *browserStream) IsPlaying() bool             { return p.Call("playing").Bool() }
++func (p *browserStream) Volume() float64             { return p.Call("volume").Float() }
++func (p *browserStream) SetVolume(gain float64)      { p.Call("setVolume", gain) }
++func (p *browserStream) SetBufferSize(time.Duration) {}
++func (p *browserStream) Position() time.Duration {
++	return time.Duration(p.Call("position").Float() * float64(time.Second))
++}
++func (p *browserStream) Seek(position time.Duration) error {
++	p.Call("seek", position.Seconds())
++	return nil
++}
++func (p *browserStream) setRepeat(repeat bool) { p.Call("repeat", repeat) }
++func (p *browserStream) setPlacement(a audio.Placement) {
++	p.Call("placement", float64(a.Left)/audio.GainUnit, float64(a.Right)/audio.GainUnit)
++}
++
++type browserMovieAudio struct {
++	output         browserOutput
++	player         *browserStream
++	gain           float64
++	bytesPerSecond int
++}
++
++func (d *browserMovieAudio) Start(int, int) {}
++func (d *browserMovieAudio) Push([]byte)    {}
++
++func (d *browserMovieAudio) startBuffered(pcm []byte, rate, channels int) {
++	d.Stop()
++	if rate != audio.DeviceRate || (channels != 1 && channels != 2) || len(pcm) < channels*2 {
++		return
++	}
++	d.bytesPerSecond = rate * channels * 2
++	d.player = d.output.stream(pcm, channels, false)
++	d.player.SetVolume(d.gain)
++	d.player.Play()
++}
++
++func (d *browserMovieAudio) Stop() {
++	if d.player != nil {
++		d.player.PauseAndStopReading()
++		d.player = nil
++	}
++}
++
++func (d *browserMovieAudio) SetSettings(settings audio.Settings) {
++	d.gain = musicVolume(settings)
++	if d.player != nil {
++		d.player.SetVolume(d.gain)
++	}
++}
++
++func (d *browserMovieAudio) PlayedBytes() (int64, bool) {
++	if d.player == nil {
++		return 0, false
++	}
++	position := d.player.Call("audiblePosition").Float()
++	return int64(position * float64(d.bytesPerSecond)), true
++}
++
++func (d *browserMovieAudio) tailPlaying() bool {
++	return d.player != nil && d.player.IsPlaying()
++}
+diff --git a/pkg/ui/browserdialogue.go b/pkg/ui/browserdialogue.go
+new file mode 100644
+index 00000000..6cb27018
+--- /dev/null
++++ b/pkg/ui/browserdialogue.go
+@@ -0,0 +1,38 @@
++package ui
++
++import (
++	"runtime"
++
++	"github.com/hajimehoshi/ebiten/v2"
++)
++
++type browserMissionDialogue struct {
++	key   browserDialogueKey
++	image *ebiten.Image
++	ready bool
++	reuse bool
++}
++
++type browserDialogueKey struct {
++	canvas     *ebiten.Image
++	serial     int
++	policy     DialogueBackdrop
++	shows      uint64
++	x, y, zoom float64
++}
++
++func (v *Viewer) prepareBrowserDialogue() bool {
++	cache := &v.browserDialogue
++	if runtime.GOOS != "js" || !v.pointerDeferred || !v.noticeOpen || v.noticeKind != NoticeDialogue ||
++		v.help != nil || v.menuBackdropUp() || v.textSmoothingEnabled || !v.canvasRemapsMap() {
++		*cache = browserMissionDialogue{}
++		return false
++	}
++	key := browserDialogueKey{v.canvas, v.noticeSerial, v.dialogueBackdrop.policy, v.dialogueBackdrop.shows,
++		v.cam.X, v.cam.Y, v.cam.Zoom}
++	cache.reuse = cache.ready && key == cache.key
++	if !cache.reuse {
++		cache.key, cache.ready = key, false
++	}
++	return cache.reuse
++}
+diff --git a/pkg/ui/browserlayout.go b/pkg/ui/browserlayout.go
+new file mode 100644
+index 00000000..f982b270
+--- /dev/null
++++ b/pkg/ui/browserlayout.go
+@@ -0,0 +1,36 @@
++package ui
++
++import (
++	"image"
++	"math"
++
++	"againrom/pkg/render/frame"
++	"againrom/pkg/ui/widgetkit"
++	"github.com/hajimehoshi/ebiten/v2"
++)
++
++type fractionalLayoutGame interface {
++	ebiten.Game
++	LayoutF(float64, float64) (float64, float64)
++}
++
++type browserGame struct {
++	fractionalLayoutGame
++	classic bool
++}
++
++func (g browserGame) LayoutF(width, height float64) (float64, float64) {
++	if g.classic {
++		ratio := float64(frame.W) / float64(frame.H)
++		width, height = math.Min(width, height*ratio), math.Min(height, width/ratio)
++	}
++	dpi := widgetkit.MonitorDeviceScale()
++	scale := min(1.0, 1280/(width*dpi), 720/(height*dpi))
++	w, h := g.fractionalLayoutGame.LayoutF(width*scale, height*scale)
++	browserPointerLayout(w, h)
++	return w, h
++}
++
++var browserPointerLayout = func(float64, float64) {}
++var gameCursorPosition = ebiten.CursorPosition
++var browserDialogueCursor = func(*image.RGBA, image.Point, float64) bool { return false }
+diff --git a/pkg/ui/browserpointer_js.go b/pkg/ui/browserpointer_js.go
+new file mode 100644
+index 00000000..018377c4
+--- /dev/null
++++ b/pkg/ui/browserpointer_js.go
+@@ -0,0 +1,45 @@
++package ui
++
++import (
++	"bytes"
++	"encoding/base64"
++	"image"
++	"image/png"
++	"syscall/js"
++
++	"github.com/hajimehoshi/ebiten/v2"
++)
++
++func init() {
++	pointer := js.Global().Get("againromPointer")
++	if !pointer.Truthy() {
++		return
++	}
++	browserPointerLayout = func(w, h float64) {
++		pointer.Call("layout", w, h)
++	}
++	gameCursorPosition = func() (int, int) {
++		if point := pointer.Call("position"); point.Truthy() {
++			return point.Index(0).Int(), point.Index(1).Int()
++		}
++		return ebiten.CursorPosition()
++	}
++	var last *image.RGBA
++	var src string
++	browserDialogueCursor = func(pic *image.RGBA, hot image.Point, scale float64) bool {
++		if pic == nil || !pointer.Call("position").Truthy() {
++			pointer.Call("hideSprite")
++			return false
++		}
++		if last != pic {
++			var encoded bytes.Buffer
++			if png.Encode(&encoded, pic) != nil {
++				pointer.Call("hideSprite")
++				return false
++			}
++			last = pic
++			src = "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes())
++		}
++		return pointer.Call("sprite", src, pic.Rect.Dx(), pic.Rect.Dy(), hot.X, hot.Y, scale).Bool()
++	}
++}
+diff --git a/pkg/ui/cutscene.go b/pkg/ui/cutscene.go
+index cf10f77e..55648605 100644
+--- a/pkg/ui/cutscene.go
++++ b/pkg/ui/cutscene.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"image"
+ 	"image/color"
++	"runtime"
+ 	"slices"
+ 	"time"
+ 
+@@ -23,7 +24,14 @@ func (a *App) SetCutscenes(source CutsceneSource) { a.cutsceneSource = source }
+ 
+ // SetStartupCutscenes names the movies that play before the menu, in order;
+ // none plays nothing.
+-func (a *App) SetStartupCutscenes(names []string) { a.startupCutscenes = slices.Clone(names) }
++func (a *App) SetStartupCutscenes(names []string) {
++	a.startupCutscenes = slices.Clone(names)
++	if runtime.GOOS == "js" {
++		a.startupCutscenes = slices.DeleteFunc(a.startupCutscenes, func(name string) bool {
++			return name == "logos/buka.smk" || name == "logos/publisher.smk"
++		})
++	}
++}
+ 
+ // SetMissionCutscene identifies the movie family for a completed mission.
+ // Loading or entering that mission does not request its movie.
+@@ -94,7 +102,11 @@ func (a *App) PlayCutsceneSequence(names []string) bool {
+ 	if a == nil {
+ 		return false
+ 	}
+-	a.StopCutscene()
++	if runtime.GOOS == "js" {
++		a.closeCutscene()
++	} else {
++		a.StopCutscene()
++	}
+ 	a.cutsceneError = nil
+ 	a.cutsceneDrain = false
+ 	if len(names) > 256 {
+@@ -209,6 +221,7 @@ func (a *App) closeCutscene() {
+ 	a.cutsceneName = ""
+ 	a.cutsceneDrain = true
+ 	ensureLayerImage(&a.cutsceneCanvas, image.Point{})
++	a.cutsceneUploaded = nil
+ 	// Discard presentation wall time at the map's existing cadence seam.
+ 	// This preserves the selected rung and stop bit, including a prior pause.
+ 	a.flow.syncCadence(true)
+@@ -297,6 +310,11 @@ func (a *App) drawCutscene(screen *ebiten.Image) {
+ 	// The ordinary draw path sees this same cache on the first restored frame.
+ 	a.flow.cursor.SetPointerHidden(true)
+ 	screen.Fill(color.Black)
++	if runtime.GOOS == "js" {
++		a.drawBrowserMovie(screen)
++		a.finishCutscenePresentation()
++		return
++	}
+ 	pic := a.composeCutscene()
+ 	size := pic.Rect.Size()
+ 	ensureLayerImage(&a.cutsceneCanvas, size).WritePixels(pic.Pix)
+@@ -317,8 +335,37 @@ func (a *App) drawCutscene(screen *ebiten.Image) {
+ 	}
+ }
+ 
++func (a *App) drawBrowserMovie(screen *ebiten.Image) {
++	pic := a.cutscene.Frame()
++	if pic == nil || pic.Rect.Empty() {
++		return
++	}
++	size := pic.Rect.Size()
++	canvas := ensureLayerImage(&a.cutsceneCanvas, size)
++	if a.cutsceneUploaded != pic {
++		canvas.WritePixels(pic.Pix)
++		a.cutsceneUploaded = pic
++	}
++	logical := a.cutsceneScreen()
++	place := frame.Fit(logical.X, logical.Y, a.winW, a.winH)
++	if !place.Valid() {
++		return
++	}
++	rect := movieRect(logical, size.X, size.Y)
++	x, y := place.Origin()
++	scale := place.Scale()
++	var op ebiten.DrawImageOptions
++	op.GeoM.Scale(scale*float64(rect.Dx())/float64(size.X), scale*float64(rect.Dy())/float64(size.Y))
++	op.GeoM.Translate(x+float64(rect.Min.X)*scale, y+float64(rect.Min.Y)*scale)
++	op.Filter = ebiten.FilterNearest
++	screen.DrawImage(canvas, &op)
++}
++
+ func (a *App) finishCutscenePresentation() {
+ 	if a.cutscene != nil && a.cutscene.FinalFrame() && !a.cutsceneFinalPresented {
++		if audio, ok := a.cutsceneAudio.(interface{ tailPlaying() bool }); ok && audio.tailPlaying() {
++			return
++		}
+ 		a.cutsceneFinalPresented = true
+ 		a.haltCutsceneAudio()
+ 	}
+diff --git a/pkg/ui/cutsceneaudio.go b/pkg/ui/cutsceneaudio.go
+index ec6c0573..88529bf4 100644
+--- a/pkg/ui/cutsceneaudio.go
++++ b/pkg/ui/cutsceneaudio.go
+@@ -56,7 +56,15 @@ func (a *App) pumpCutsceneAudio() {
+ 	if !a.cutsceneAudioStarted {
+ 		a.cutsceneAudioStarted = true
+ 		if rate, channels := a.cutscene.AudioFormat(); rate != 0 {
+-			a.cutsceneAudio.Start(int(rate), int(channels))
++			pcm, bufferedRate, bufferedChannels := a.cutscene.TakeBufferedAudio()
++			if device, ok := a.cutsceneAudio.(interface{ startBuffered([]byte, int, int) }); ok {
++				device.startBuffered(pcm, int(bufferedRate), int(bufferedChannels))
++			} else {
++				a.cutsceneAudio.Start(int(rate), int(channels))
++				if len(pcm) > 0 {
++					a.cutsceneAudio.Push(pcm)
++				}
++			}
+ 			// The device's played position then paces the frames (VIDEO-081); a
+ 			// device with no clock, or one whose session did not open, leaves
+ 			// the timer wait in charge.
+diff --git a/pkg/ui/cutsceneaudiodev.go b/pkg/ui/cutsceneaudiodev.go
+index b097eba3..1c6b007c 100644
+--- a/pkg/ui/cutsceneaudiodev.go
++++ b/pkg/ui/cutsceneaudiodev.go
+@@ -18,6 +18,11 @@ func OpenCutsceneAudio(st audio.Settings) (CutsceneAudioDevice, error) {
+ 	if err := d.open(st); err != nil {
+ 		return nil, err
+ 	}
++	if browser, ok := d.ctx.(interface {
++		Cutscene(audio.Settings) CutsceneAudioDevice
++	}); ok {
++		return browser.Cutscene(st), nil
++	}
+ 	d.newPlayer = func(src io.Reader) (cutscenePlayer, error) {
+ 		raw, err := d.ctx.NewPlayer(src)
+ 		if err != nil {
+diff --git a/pkg/ui/deliverydev.go b/pkg/ui/deliverydev.go
+index 01024cf5..8c0a7991 100644
+--- a/pkg/ui/deliverydev.go
++++ b/pkg/ui/deliverydev.go
+@@ -437,6 +437,9 @@ func (b *deliveryBuffer) Move(placement audio.Placement) {
+ 		b.reader.mu.Lock()
+ 		b.reader.placement = placement
+ 		b.reader.mu.Unlock()
++		if player, ok := b.player.(interface{ setPlacement(audio.Placement) }); ok {
++			player.setPlacement(placement)
++		}
+ 		b.shared.record(b.id, "move", b.phaseLocked(), b.player.Volume())
+ 	}
+ 	b.mu.Unlock()
+@@ -457,6 +460,9 @@ func (b *deliveryBuffer) SetRepeat(repeat bool) {
+ 		b.reader.mu.Lock()
+ 		b.reader.repeat = repeat
+ 		b.reader.mu.Unlock()
++		if player, ok := b.player.(interface{ setRepeat(bool) }); ok {
++			player.setRepeat(repeat)
++		}
+ 	}
+ 	b.mu.Unlock()
+ }
+diff --git a/pkg/ui/deviceoutput.go b/pkg/ui/deviceoutput.go
+index 413228ea..c76bb9b6 100644
+--- a/pkg/ui/deviceoutput.go
++++ b/pkg/ui/deviceoutput.go
+@@ -10,6 +10,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"againrom/pkg/audio"
+ 	ebitenaudio "github.com/hajimehoshi/ebiten/v2/audio"
+ )
+ 
+@@ -86,6 +87,18 @@ func (p *devicePlayer) Volume() float64 { return math.Float64frombits(p.gain.Loa
+ 
+ func (p *devicePlayer) DeviceGain() float64 { return p.deviceStream.Volume() }
+ 
++func (p *devicePlayer) setPlacement(placement audio.Placement) {
++	if stream, ok := p.deviceStream.(interface{ setPlacement(audio.Placement) }); ok {
++		stream.setPlacement(placement)
++	}
++}
++
++func (p *devicePlayer) setRepeat(repeat bool) {
++	if stream, ok := p.deviceStream.(interface{ setRepeat(bool) }); ok {
++		stream.setRepeat(repeat)
++	}
++}
++
+ // Close stops the player and its reading of the source, as the closing of an
+ // Ebitengine player does; the device player is released once unreachable.
+ func (p *devicePlayer) Close() error {
+diff --git a/pkg/ui/framelog.go b/pkg/ui/framelog.go
+index 85195fa9..82ddb483 100644
+--- a/pkg/ui/framelog.go
++++ b/pkg/ui/framelog.go
+@@ -91,7 +91,7 @@ func (l *frameLog) flush(now time.Time) {
+ 	l.windowStart, l.fallbackStart, l.gcStart = now, fallbacks, ms
+ }
+ 
+-func gameFor(a *App, path string) (ebiten.Game, func()) {
++func gameFor(a *App, path string) (fractionalLayoutGame, func()) {
+ 	if path != "" {
+ 		if l := newFrameLog(a, path); l != nil {
+ 			return l, func() { l.out.Close() }
+@@ -101,7 +101,14 @@ func gameFor(a *App, path string) (ebiten.Game, func()) {
+ }
+ 
+ func runGame(a *App) error {
++	if runtime.GOOS == "js" {
++		a.SetTextSmoothing(false)
++	}
+ 	g, closeLog := gameFor(a, os.Getenv(FrameLogEnv))
+ 	defer closeLog()
++	if runtime.GOOS == "js" {
++		return ebiten.RunGameWithOptions(browserGame{g, os.Getenv("AGAINROM_DISPLAY") == "classic"},
++			&ebiten.RunGameOptions{DisableHiDPI: true})
++	}
+ 	return ebiten.RunGame(g)
+ }
+diff --git a/pkg/ui/framesmoothing.go b/pkg/ui/framesmoothing.go
+index ada70be8..acb8595d 100644
+--- a/pkg/ui/framesmoothing.go
++++ b/pkg/ui/framesmoothing.go
+@@ -2,6 +2,7 @@ package ui
+ 
+ import (
+ 	"github.com/hajimehoshi/ebiten/v2"
++	"runtime"
+ 
+ 	"againrom/pkg/render/catmullrom"
+ )
+@@ -20,6 +21,15 @@ func drawFinalFrame(dst, src *ebiten.Image, op *ebiten.DrawImageOptions, buf **e
+ 	if dst != nil && src != nil && op != nil {
+ 		s = op.GeoM.Element(0, 0)
+ 	}
++	if runtime.GOOS == "js" && s > 0 {
++		fast := *op
++		fast.Filter = ebiten.FilterNearest
++		if filter == filterSmooth && s != 1 {
++			fast.Filter = ebiten.FilterLinear
++		}
++		dst.DrawImage(src, &fast)
++		return
++	}
+ 	switch stageOf(filter, s).window {
+ 	case scaleNone:
+ 	case scaleNearest:
+diff --git a/pkg/ui/missiontextsmoothing.go b/pkg/ui/missiontextsmoothing.go
+index c4d2b213..05a77828 100644
+--- a/pkg/ui/missiontextsmoothing.go
++++ b/pkg/ui/missiontextsmoothing.go
+@@ -1,5 +1,7 @@
+ package ui
+ 
++import "runtime"
++
+ // SetTextSmoothing turns owner decision method C's mission-HUD overlay
+ // (DIV-1385) on or off, mirroring App.SetTextSmoothing. Off reproduces
+ // exactly today's renderer: drawFrame never opens a capture window.
+@@ -7,5 +9,5 @@ func (v *Viewer) SetTextSmoothing(enabled bool) {
+ 	if v == nil {
+ 		return
+ 	}
+-	v.textSmoothingEnabled = enabled
++	v.textSmoothingEnabled = enabled && runtime.GOOS != "js"
+ }
+diff --git a/pkg/ui/music.go b/pkg/ui/music.go
+index 68d2a60d..1c285ce7 100644
+--- a/pkg/ui/music.go
++++ b/pkg/ui/music.go
+@@ -2,6 +2,7 @@ package ui
+ 
+ import (
+ 	"math"
++	"runtime"
+ 	"slices"
+ 	"time"
+ 
+@@ -142,6 +143,10 @@ func (a *App) SetMusic(desc *MusicDescription, source MusicSource, device MusicD
+ 	if a.flow != nil && a.flow.soundOptions.ReadPlayback != nil {
+ 		a.music.SetPreferences(a.flow.soundOptions.ReadPlayback())
+ 	}
++	if runtime.GOOS == "js" && a.flow != nil && a.flow.screen == ScreenMenu &&
++		a.cutsceneSource != nil && len(a.startupCutscenes) > 0 {
++		return
++	}
+ 	a.syncMusic()
+ }
+ 
+diff --git a/pkg/ui/shroud.go b/pkg/ui/shroud.go
+index e93029ca..7df3bb1f 100644
+--- a/pkg/ui/shroud.go
++++ b/pkg/ui/shroud.go
+@@ -1,8 +1,10 @@
+ package ui
+ 
+ import (
++	"bytes"
+ 	"image"
+ 	"image/color"
++	"runtime"
+ 
+ 	"github.com/hajimehoshi/ebiten/v2"
+ )
+@@ -20,10 +22,59 @@ func (v *Viewer) drawShroud(dst *ebiten.Image) {
+ 		v.fogInk = ebiten.NewImage(1, 1)
+ 		v.fogInk.Fill(color.Black)
+ 	}
+-	v.paintShroud(v.fogCanvas, v.fogInk)
++	if runtime.GOOS == "js" {
++		v.paintBrowserShroud()
++	} else {
++		v.paintShroud(v.fogCanvas, v.fogInk)
++	}
+ 	dst.DrawImage(v.fogCanvas, nil)
+ }
+ 
++type browserShroud struct {
++	canvas  *ebiten.Image
++	view    [3]float64
++	cells   image.Rectangle
++	world   image.Point
++	mode    Mode
++	fog     []byte
++	verts   []ebiten.Vertex
++	indices []uint32
++}
++
++func (v *Viewer) paintBrowserShroud() {
++	s := &v.browserFog
++	world := image.Pt(v.fogCols, v.fogRows)
++	mode := v.Mode()
++	view := [3]float64{v.cam.X, v.cam.Y, v.cam.Zoom}
++	cells, _ := v.renderCellRect()
++	if s.canvas == v.fogCanvas && s.view == view && s.cells == cells && s.world == world && s.mode == mode &&
++		bytes.Equal(s.fog, v.fogPlane) {
++		return
++	}
++	s.canvas, s.view, s.cells, s.world, s.mode = v.fogCanvas, view, cells, world, mode
++	s.fog = append(s.fog[:0], v.fogPlane...)
++	v.fogCanvas.Fill(color.Transparent)
++	op := &ebiten.DrawTrianglesOptions{Blend: ebiten.BlendCopy}
++	flush := func() {
++		if len(s.indices) != 0 {
++			v.fogCanvas.DrawTriangles32(s.verts, s.indices, v.fogInk, op)
++		}
++		s.verts, s.indices = s.verts[:0], s.indices[:0]
++	}
++	v.forEachDrawnTile(func(col, row int) {
++		if len(s.verts)+4 > ebiten.MaxVertexCount {
++			flush()
++		}
++		quad := v.shroudQuad(col, row)
++		base := uint32(len(s.verts))
++		s.verts = append(s.verts, quad[:]...)
++		for _, i := range quadIndices {
++			s.indices = append(s.indices, base+uint32(i))
++		}
++	})
++	flush()
++}
++
+ type shroudTarget interface {
+ 	triangleTarget
+ 	Fill(color.Color)
+@@ -37,12 +88,17 @@ func (v *Viewer) paintShroud(dst shroudTarget, ink *ebiten.Image) {
+ func (v *Viewer) drawShroudTiles(dst triangleTarget, ink *ebiten.Image) {
+ 	op := &ebiten.DrawTrianglesOptions{Blend: ebiten.BlendCopy}
+ 	v.forEachDrawnTile(func(col, row int) {
+-		verts := v.cellSpace().vertices(v.cam, col, row)
+-		for i, p := range [4]image.Point{{col, row}, {col + 1, row}, {col, row + 1}, {col + 1, row + 1}} {
+-			verts[i].SrcX, verts[i].SrcY = 0.5, 0.5
+-			verts[i].ColorR, verts[i].ColorG, verts[i].ColorB = 1, 1, 1
+-			verts[i].ColorA = 1 - fogScale(v.fogAt(p.X, p.Y))
+-		}
++		verts := v.shroudQuad(col, row)
+ 		dst.DrawTriangles(verts[:], quadIndices[:], ink, op)
+ 	})
+ }
++
++func (v *Viewer) shroudQuad(col, row int) [4]ebiten.Vertex {
++	verts := v.cellSpace().vertices(v.cam, col, row)
++	for i, p := range [4]image.Point{{col, row}, {col + 1, row}, {col, row + 1}, {col + 1, row + 1}} {
++		verts[i].SrcX, verts[i].SrcY = 0.5, 0.5
++		verts[i].ColorR, verts[i].ColorG, verts[i].ColorB = 1, 1, 1
++		verts[i].ColorA = 1 - fogScale(v.fogAt(p.X, p.Y))
++	}
++	return verts
++}
+diff --git a/pkg/ui/sounddev.go b/pkg/ui/sounddev.go
+index 9c2bc747..f7ca5d9f 100644
+--- a/pkg/ui/sounddev.go
++++ b/pkg/ui/sounddev.go
+@@ -16,6 +16,7 @@ var (
+ 	audioContextOnce sync.Once
+ 	audioContext     deviceOutput
+ 	audioContextErr  error
++	platformAudio    func() deviceOutput
+ )
+ 
+ type soundVoicePlayer interface {
+@@ -113,7 +114,12 @@ func openAudioContext() (deviceOutput, error) {
+ 				audioContextErr = fmt.Errorf("audio: opening the device: %v", r)
+ 			}
+ 		}()
+-		audioContext = ebitenOutput{ctx: ebitenaudio.NewContext(audio.DeviceRate)}
++		if platformAudio != nil {
++			audioContext = platformAudio()
++		}
++		if audioContext == nil {
++			audioContext = ebitenOutput{ctx: ebitenaudio.NewContext(audio.DeviceRate)}
++		}
+ 	})
+ 	if audioContextErr != nil {
+ 		return nil, audioContextErr
+diff --git a/pkg/ui/towntalk.go b/pkg/ui/towntalk.go
+index 61b39825..10f9e9d1 100644
+--- a/pkg/ui/towntalk.go
++++ b/pkg/ui/towntalk.go
+@@ -52,8 +52,20 @@ type TownTalkView struct {
+ // own state: the revision a redraw keys on, the conversations shown, and the
+ // button and backdrop the pointer last set. Its zero value is a closed window.
+ type TownTalk struct {
++	revision   uint64
++	shows      uint64
++	button     DialogueButtonState
++	backdrop   DialogueBackdrop
++	picture    *image.RGBA
++	pictureKey townTalkPictureKey
++}
++
++type townTalkPictureKey struct {
+ 	revision uint64
+-	shows    uint64
++	page     TownTalkPage
++	font     *text.Font
++	frame    *DialogFrame
++	label    string
+ 	button   DialogueButtonState
+ 	backdrop DialogueBackdrop
+ }
+@@ -75,6 +87,7 @@ func (w *TownTalk) Touch() { w.revision++ }
+ // the revision keeps counting.
+ func (w *TownTalk) Reset() {
+ 	w.shows, w.button, w.backdrop = 0, DialogueButtonState{}, DialogueBackdrop{}
++	w.picture, w.pictureKey = nil, townTalkPictureKey{}
+ }
+ 
+ // Revision is the count of picture changes.
+@@ -113,10 +126,20 @@ func (w *TownTalk) Layout(v TownTalkView) Dialog {
+ // Picture is the window drawn for the current page.
+ func (w *TownTalk) Picture(v TownTalkView) (*image.RGBA, bool) {
+ 	if !v.Open || (v.Profile.NeedsFont && v.Art.Font == nil) {
++		w.picture, w.pictureKey = nil, townTalkPictureKey{}
+ 		return nil, false
+ 	}
++	key := townTalkPictureKey{w.revision, v.Page, v.Art.Font, v.Art.Frame, v.Art.Words.NoticeButton, w.button, w.backdrop}
++	capture := text.Capturing()
++	if !capture && w.picture != nil && key == w.pictureKey {
++		return w.picture, true
++	}
+ 	l := w.Layout(v).WithFaceWindow(v.Page.FaceWindow)
+-	return RenderNotice(l, v.Art.Font, v.Page.Text, v.Page.Face), true
++	pic := RenderNotice(l, v.Art.Font, v.Page.Text, v.Page.Face)
++	if !capture {
++		w.picture, w.pictureKey = pic, key
++	}
++	return pic, true
+ }
+ 
+ // Frame is the window's frame art and its body rectangle.
+diff --git a/pkg/ui/towntalk_cache_test.go b/pkg/ui/towntalk_cache_test.go
+new file mode 100644
+index 00000000..80651c2e
+--- /dev/null
++++ b/pkg/ui/towntalk_cache_test.go
+@@ -0,0 +1,39 @@
++package ui
++
++import (
++	"testing"
++
++	"againrom/pkg/render/text"
++)
++
++func TestTownTalkReusesPictureUntilItChanges(t *testing.T) {
++	w := TownTalk{}
++	view := TownTalkView{
++		Open: true,
++		Page: TownTalkPage{Text: "A"},
++		Art:  TownTalkArt{Font: smoothingTestFont()},
++	}
++	base, open := w.Picture(view)
++	if base == nil || !open {
++		t.Fatal("dialogue did not render")
++	}
++	cached, _ := w.Picture(view)
++	if cached != base {
++		t.Fatal("unchanged dialogue was rendered again")
++	}
++
++	calls := text.Record(func() { w.Picture(view) })
++	if len(calls) == 0 {
++		t.Fatal("rendering from a populated cache omitted captured glyphs")
++	}
++	w.SetVisual(DialogueButtonState{Hover: true, Inside: true}, DialogueBackdrop{})
++	hover, _ := w.Picture(view)
++	if hover == base {
++		t.Fatal("button hover did not invalidate the picture")
++	}
++	view.Page.Text = "AA"
++	next, _ := w.Picture(view)
++	if next == hover {
++		t.Fatal("new dialogue text did not invalidate the picture")
++	}
++}
+diff --git a/pkg/ui/viewer.go b/pkg/ui/viewer.go
+index efca0c0e..d91ff0ca 100644
+--- a/pkg/ui/viewer.go
++++ b/pkg/ui/viewer.go
+@@ -847,6 +847,8 @@ type Viewer struct {
+ 	noticeLayouts        [4]Dialog
+ 	dialogFrame          *DialogFrame
+ 	fogCanvas, fogInk    *ebiten.Image
++	browserFog           browserShroud
++	browserDialogue      browserMissionDialogue
+ 	failureLoadCheck     func() bool
+ 	noticeBackdrop       color.RGBA
+ 	noticeBackdropCustom bool
+@@ -2814,7 +2816,7 @@ type Input struct {
+ // readInput samples this tick's viewer input from the engine; the front-end
+ // input takes its cursor, focus and modifiers from it.
+ func readInput() Input {
+-	cx, cy := ebiten.CursorPosition()
++	cx, cy := gameCursorPosition()
+ 	_, wy := ebiten.Wheel()
+ 	// THE FOUR LETTER KEYS ARE GONE (docs/1028-command-panel contract B4;
+ 	// `DIV-233`): the camera keeps only the arrows, freeing A, D, W and S for
+@@ -3317,9 +3319,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
+ 	// world pixel is composed.
+ 	v.syncMapViewport()
+ 	ensureLayerImage(&v.canvas, image.Pt(v.frameW, v.frameH))
++	dialogueCached := v.prepareBrowserDialogue()
+ 	// Clear the whole frame so neither the map nor HUD leaves pixels from the
+ 	// previous composition after state or logical width changes.
+-	v.canvas.Clear()
++	if !dialogueCached {
++		v.canvas.Clear()
++	}
+ 	v.canvasLog.reset(v.canvas.Bounds())
+ 	if v.textSmoothingEnabled {
+ 		// Method C captures the character panel, mission card, hover tooltip
+@@ -3327,7 +3332,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
+ 		text.ResetCapture()
+ 	}
+ 	v.windowMap = windowMap{deferred: !v.canvasRemapsMap()}
+-	v.drawFrame(v.canvas)
++	if dialogueCached {
++		v.canvas.DrawImage(v.browserDialogue.image, &ebiten.DrawImageOptions{Blend: ebiten.BlendCopy})
++		v.paintNotice(v.canvas)
++	} else {
++		v.drawFrame(v.canvas)
++	}
+ 	placed := v.windowMap
+ 	v.windowMap = windowMap{}
+ 	v.canvasLog.end()
+@@ -3864,6 +3874,13 @@ var blitPointerLayer = func(dst, img *ebiten.Image, op *ebiten.DrawImageOptions,
+ }
+ 
+ func (v *Viewer) drawPointer(dst *ebiten.Image, scale, originX, originY float64) {
++	if v.browserDialogue.ready {
++		if pic, at, ok := v.mapCursorPresent(); ok &&
++			browserDialogueCursor(pic, image.Pt(v.cursorX, v.cursorY).Sub(at), scale) {
++			return
++		}
++	}
++	browserDialogueCursor(nil, image.Point{}, 0)
+ 	finalFrameFilter = v.canvasFilter()
+ 	place := func(at image.Point) (float64, float64) {
+ 		return originX + float64(at.X)*scale, originY + float64(at.Y)*scale
+@@ -4318,10 +4335,15 @@ func (v *Viewer) paintNotice(screen *ebiten.Image) {
+ 	}
+ 	l := v.noticeLayout()
+ 	row := l.styleRow()
+-	if row.frameShadows {
++	if row.frameShadows && !v.browserDialogue.reuse {
+ 		body := image.Rectangle{Max: l.Box.Size().Sub(image.Pt(row.inset, row.inset))}
+ 		v.dialogueBackdrop.drawFrameShadows(screen, &v.canvasLog, l.Frame, body, at, scale, text.Captured()[:max(0, noticeCapture)])
+ 	}
++	if v.browserDialogue.key.canvas == screen && !v.browserDialogue.reuse {
++		background := ensureLayerImage(&v.browserDialogue.image, screen.Bounds().Size())
++		background.DrawImage(screen, &ebiten.DrawImageOptions{Blend: ebiten.BlendCopy})
++		v.browserDialogue.ready = true
++	}
+ 	if v.noticeFresh {
+ 		uploadLayerImage(&v.noticeImg, pic)
+ 		v.noticeFresh = false
+diff --git a/pkg/video/player.go b/pkg/video/player.go
+index 5df7b560..d72a5929 100644
+--- a/pkg/video/player.go
++++ b/pkg/video/player.go
+@@ -46,7 +46,15 @@ type Player struct {
+ 	once          sync.Once
+ 	// sound carries the sound clock to the decoder goroutine of a Smacker
+ 	// stream; nil for any other stream.
+-	sound *soundSource
++	sound         *soundSource
++	bufferedAudio []byte
++	bufferedInfo  Info
++}
++
++func (p *Player) TakeBufferedAudio() ([]byte, uint32, uint8) {
++	pcm := p.bufferedAudio
++	p.bufferedAudio = nil
++	return pcm, p.bufferedInfo.AudioRate, p.bufferedInfo.AudioChannels
+ }
+ 
+ func NewPlayer(input io.ReadCloser) *Player {
+diff --git a/pkg/video/smackerdecode.go b/pkg/video/smackerdecode.go
+index 1b31d693..2e2991b7 100644
+--- a/pkg/video/smackerdecode.go
++++ b/pkg/video/smackerdecode.go
+@@ -3,6 +3,7 @@ package video
+ import (
+ 	"fmt"
+ 	"io"
++	"runtime"
+ 	"sync"
+ 	"time"
+ 
+@@ -58,15 +59,48 @@ func StartSmackerDecoderWith(media []byte, sc *Sidecar) (*Player, error) {
+ 		d.EnableAudio(smackerAudioTrack, true)
+ 	}
+ 	d.EnableVideo(true)
++	var buffered []byte
++	if runtime.GOOS == "js" && info.HasAudio() {
++		buffered, err = decodeMovieAudio(media)
++		if err != nil {
++			return nil, err
++		}
++		d.EnableAudio(smackerAudioTrack, false)
++	}
+ 	pr, pw := io.Pipe()
+ 	stop := make(chan struct{})
+ 	snd := &soundSource{}
+ 	go writeSmackerStream(pw, d, info, newPresenter(d.Width(), d.Height(), d.Frames(), sc), snd, stop)
+ 	pl := NewPlayer(&stopOnClose{PipeReader: pr, stop: stop})
+ 	pl.sound = snd
++	pl.bufferedAudio, pl.bufferedInfo = buffered, info
+ 	return pl, nil
+ }
+ 
++func decodeMovieAudio(media []byte) ([]byte, error) {
++	d, err := smacker.Open(media)
++	if err != nil {
++		return nil, err
++	}
++	d.EnableAudio(smackerAudioTrack, true)
++	var pcm []byte
++	for n := 0; n < d.Frames(); n++ {
++		f, err := d.Next()
++		if err != nil {
++			return nil, err
++		}
++		chunk := f.Audio[smackerAudioTrack]
++		if len(chunk) > MaxMediaBytes-len(pcm) {
++			return nil, fmt.Errorf("video: decoded audio exceeds size limit")
++		}
++		pcm = append(pcm, chunk...)
++		if n%32 == 31 {
++			time.Sleep(time.Millisecond)
++		}
++	}
++	return pcm, nil
++}
++
+ // frameSource is the part of a decoder the stream writer uses.
+ type frameSource interface {
+ 	IntervalUnits() uint32

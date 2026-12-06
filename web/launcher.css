@@ -1,0 +1,159 @@
+:root {
+  --pixel-font: "Press Start 2P", "Courier New", monospace;
+  --pixel-ink: #eddbbd;
+  --pixel-wall: #2c110d;
+  --pixel-dark: #100806;
+}
+:focus-visible { outline: 2px dashed #edb681; outline-offset: 4px; }
+[hidden] { display: none !important; }
+:root {
+  color-scheme: dark;
+  color: var(--pixel-ink);
+  background: #180a07;
+  font-family: var(--pixel-font);
+}
+* { box-sizing: border-box; }
+body {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  margin: 0;
+  background-color: #1d0c08;
+  background-image:
+    repeating-linear-gradient(0deg, #0003 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, transparent 0 31px, #a54a2410 31px 32px),
+    linear-gradient(#36130d, #170906 75%);
+}
+a { color: inherit; }
+#launcher, footer {
+  width: min(100% - 3.5rem, 55rem);
+  margin-inline: auto;
+}
+#launcher {
+  display: grid;
+  align-content: center;
+  padding-block: clamp(1.7rem, 5vh, 3.5rem);
+}
+.editions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(1.3rem, 4vw, 2.8rem);
+}
+.edition {
+  --accent: #711b12;
+  --accent-light: #a74727;
+  --accent-dark: #3f0e08;
+  min-width: 0;
+  padding: 8px;
+  background: var(--pixel-wall);
+  border: 2px solid #65301f;
+  box-shadow:
+    0 0 0 2px var(--pixel-dark),
+    0 0 0 4px #78402a,
+    6px 6px 0 4px #100806;
+}
+.edition:nth-child(2) {
+  --accent: #622018;
+  --accent-light: #984530;
+  --accent-dark: #380f0b;
+}
+.cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: #1a0c12;
+  border: 2px solid var(--pixel-dark);
+}
+.details {
+  display: grid;
+  justify-items: center;
+  gap: 1rem;
+  padding: 1.15rem .45rem .8rem;
+  text-align: center;
+}
+h2, p { margin: 0; font-weight: normal; }
+h2 {
+  font-size: clamp(.85rem, 2vw, 1.15rem);
+  line-height: 1.55;
+  text-shadow: 2px 2px #140805;
+}
+p { color: #c3a47e; font-size: clamp(.55rem, 1.2vw, .65rem); line-height: 1.65; margin-top: .35rem; }
+.play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .75rem;
+  min-width: min(100%, 12rem);
+  min-height: 46px;
+  margin: 2px 4px 5px;
+  padding: .6rem 1rem;
+  border: 3px solid;
+  border-color: var(--accent-light) var(--accent-dark) var(--accent-dark) var(--accent-light);
+  border-radius: 0;
+  background: var(--accent);
+  color: #fff0d4;
+  box-shadow: 0 0 0 2px #110704, 4px 4px 0 2px #110704;
+  text-decoration: none;
+  font-family: inherit;
+  font-size: .73rem;
+  text-transform: uppercase;
+}
+.play span {
+  width: 7px;
+  height: 9px;
+  background: currentColor;
+  clip-path: polygon(0 0, 40% 0, 40% 22%, 70% 22%, 70% 38%, 100% 38%, 100% 62%, 70% 62%, 70% 78%, 40% 78%, 40% 100%, 0 100%);
+}
+.play:hover { filter: brightness(1.15); }
+.play:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 2px #110704, 2px 2px 0 2px #110704;
+}
+footer {
+  padding: 1.4rem 0 1.6rem;
+  border-top: 2px solid #70402b;
+  text-align: center;
+  font-size: .62rem;
+  line-height: 1.8;
+}
+footer a { color: #d6a881; text-underline-offset: .35em; }
+footer a:hover { color: #f3c28f; }
+@media (max-width: 36rem) {
+  #launcher, footer { width: min(100% - 2.5rem, 23rem); }
+  .editions { grid-template-columns: 1fr; gap: 1.7rem; }
+}
+
+.screen-mode {
+  display: grid;
+  justify-items: center;
+  gap: .75rem;
+  margin-bottom: 1.65rem;
+  font-size: .65rem;
+  line-height: 1.5;
+}
+.screen-mode select {
+  max-width: 100%;
+  padding: .7rem;
+  border: 2px solid #78402a;
+  border-radius: 0;
+  background: var(--pixel-wall);
+  color: var(--pixel-ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.purchase {
+  font-size: .65rem;
+  color: #edc099;
+  border: 2px solid #78402a;
+  background: #2c110d;
+  padding: .7rem .8rem;
+  text-decoration: none;
+}
+.purchase:hover { background: #492219; color: #fff0d4; }
+#loading { text-align: center; margin-top: 1.25rem; }
+button:disabled, select:disabled { opacity: .6; cursor: wait; }
+progress { width: min(100%, 30rem); accent-color: #a74727; }
+body.running { overflow: hidden; background: #000; display: block; }
+body.running canvas { position: fixed; inset: 0; margin: auto; }
