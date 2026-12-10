@@ -157,3 +157,20 @@ button:disabled, select:disabled { opacity: .6; cursor: wait; }
 progress { width: min(100%, 30rem); accent-color: #a74727; }
 body.running { overflow: hidden; background: #000; display: block; }
 body.running canvas { position: fixed; inset: 0; margin: auto; touch-action: none; }
+
+.updates {
+  margin-top: 1.8rem;
+  padding: clamp(1rem, 3vw, 1.6rem);
+  border: 2px solid #78402a;
+  background: var(--pixel-wall);
+  box-shadow: inset 0 0 0 2px #110704;
+}
+.updates h2, .updates h3 { margin: 0; line-height: 1.6; }
+.updates h2 { color: #fff0d4; font-size: .82rem; }
+.updates h3 { margin-top: .55rem; color: #edc099; font-size: .67rem; }
+.updates ul {
+  margin: .9rem 0 0;
+  padding-inline-start: 1.15rem;
+  font: .95rem/1.5 system-ui, sans-serif;
+}
+.updates li + li { margin-top: .3rem; }
