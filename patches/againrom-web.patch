@@ -1,5 +1,293 @@
+diff --git a/pkg/game/currentsession.go b/pkg/game/currentsession.go
+index d717ee2be425e85562838c841dc48ebca8a0ff1f..b0855186cbfda6b0b6ae4aa13de82460b7079fc9 100644
+--- a/pkg/game/currentsession.go
++++ b/pkg/game/currentsession.go
+@@ -50,6 +50,7 @@ type currentFameResult struct {
+ }
+ 
+ type currentViewResidue struct {
++	Groups                     *[10][]uint32      `json:",omitempty"`
+ 	Animation                  *ui.AnimationState `json:",omitempty"`
+ 	PressedSpell               uint32             `json:",omitempty"`
+ 	Zoom, FractionX, FractionY float64
+@@ -126,6 +127,7 @@ func projectCurrentSession(doc *sav.DocumentData, s Snapshot) error {
+ 			return err
+ 		}
+ 		a.Session.View = &currentViewResidue{Zoom: v.Zoom, FractionX: v.ViewX - math.Round(v.ViewX), FractionY: v.ViewY - math.Round(v.ViewY), Speed: raw.Speed, PeriodUS: v.PeriodUS, Unpaced: v.Unpaced, PlayerPaused: v.PlayerPaused}
++		a.Session.View.Groups = v.Groups
+ 		a.Session.View.Panels = &currentPanelVisibility{DollOpen: v.DollOpen, WornOpen: v.WornOpen}
+ 		if s.mapAnimation != nil {
+ 			animation := *s.mapAnimation
+@@ -267,6 +269,7 @@ func applyCurrentView(v *ui.SaveApplicationState, raw OriginalStateData, a *curr
+ 		return
+ 	}
+ 	r := a.Session.View
++	v.Groups = r.Groups
+ 	if r.Panels != nil {
+ 		v.DollOpen, v.WornOpen = r.Panels.DollOpen, r.Panels.WornOpen
+ 	}
+diff --git a/pkg/game/iteminfo.go b/pkg/game/iteminfo.go
+index efd92dd7505b09f42eff970241e2919c609860fd..2e775cb96cca5fededcacb8b73ade02888ee9436 100644
+--- a/pkg/game/iteminfo.go
++++ b/pkg/game/iteminfo.go
+@@ -387,7 +387,7 @@ func itemEffectInfoLine(effect sim.ItemEffect, table *mapload.Table, installed .
+ 	if int(effect.Kind) < len(words.ItemStats) && words.ItemStats[effect.Kind] != "" {
+ 		name = words.ItemStats[effect.Kind]
+ 	}
+-	suffix := itemEffectModeInfo(effect)
++	suffix := itemEffectModeInfo(effect, words.DurationUnit)
+ 	switch {
+ 	case effect.Kind == 41:
+ 		spell := shopstock.OperandLow(effect.Operand)
+@@ -428,15 +428,17 @@ func itemEffectInfoLine(effect sim.ItemEffect, table *mapload.Table, installed .
+ 	}
+ }
+ 
+-func itemEffectModeInfo(effect sim.ItemEffect) string {
++func itemEffectModeInfo(effect sim.ItemEffect, durationUnit string) string {
+ 	switch effect.Mode {
+ 	case 0:
+ 		return ""
+ 	case 8:
+ 		return " (single use)"
+-	case 1, 2, 4:
+-		name := map[uint8]string{1: "duration", 2: "continuous", 4: "charges"}[effect.Mode]
+-		return fmt.Sprintf(" (%s %d)", name, shopstock.OperandHigh(effect.Operand)>>4)
++	case 1, 2:
++		seconds := float64(shopstock.OperandHigh(effect.Operand)) / 16
++		return fmt.Sprintf(" (%g %s)", seconds, durationUnit)
++	case 4:
++		return fmt.Sprintf(" (charges %d)", shopstock.OperandHigh(effect.Operand)>>4)
+ 	default:
+ 		return fmt.Sprintf(" (mode %d)", effect.Mode)
+ 	}
+diff --git a/pkg/game/iteminfo_test.go b/pkg/game/iteminfo_test.go
+index b8eb1c0cc62a3ddd4162ef73d38816cf822c917a..025f675ba8ec369f5f60c3645b50be4d2af47b7f 100644
+--- a/pkg/game/iteminfo_test.go
++++ b/pkg/game/iteminfo_test.go
+@@ -97,8 +97,8 @@ func TestItemFormatterUsesInstalledStatsLabelsAndOriginalLiteralForms(t *testing
+ 		effect sim.ItemEffect
+ 		want   string
+ 	}{
+-		{sim.ItemEffect{Kind: 2, Mode: 1, Operand: 5}, "#Installed Body: +5 (duration 0)"},
+-		{sim.ItemEffect{Kind: 2, Mode: 2, Operand: 5}, "#Installed Body: +5% (continuous 0)"},
++		{sim.ItemEffect{Kind: 2, Mode: 1, Operand: 5}, "#Installed Body: +5 (0 sec)"},
++		{sim.ItemEffect{Kind: 2, Mode: 2, Operand: 5}, "#Installed Body: +5% (0 sec)"},
+ 		{sim.ItemEffect{Kind: 2, Mode: 4, Operand: 5}, "#Installed Body:   5.0 (charges 0)"},
+ 		{sim.ItemEffect{Kind: 2, Mode: 8, Operand: 5}, "#Installed Body 5 (single use)"},
+ 		{sim.ItemEffect{Kind: 43, Operand: 2 | 3<<8}, "#Installed Damage: 2-5"},
+diff --git a/pkg/game/secondmissionsave_release_test.go b/pkg/game/secondmissionsave_release_test.go
+index 262f468036817c2020b7dde15533c8095f07223b..2184c35ab1ea469899bc6cbce2bcb64546508a31 100644
+--- a/pkg/game/secondmissionsave_release_test.go
++++ b/pkg/game/secondmissionsave_release_test.go
+@@ -851,3 +851,41 @@ func secondMissionNoticeBoundary(t *testing.T, mission int) {
+ 	}
+ 	t.Log("active notice blocks F2/F4/seam; legally saved pending [2,3] survives cold LOAD and ordered replay")
+ }
++
++func TestReleaseSecondMissionTwentyTimedSaveRestoresControlGroup(t *testing.T) {
++	f, app := secondMissionSettledAt(t, 20)
++	store := SaveStore{Dir: t.TempDir()}
++	now := time.Unix(100, 0)
++	f.ConfigureSaveSeams(app, store, OriginalStore{}, func() time.Time { return now })
++
++	id := uint32(f.live.mission.ids[0])
++	if err := app.HeadlessSelectEntity(id); err != nil {
++		t.Fatal(err)
++	}
++	if err := app.HeadlessKey("ctrl-1"); err != nil {
++		t.Fatal(err)
++	}
++
++	now = now.Add(5 * time.Minute)
++	if err := app.HeadlessStep(); err != nil {
++		t.Fatal(err)
++	}
++	raw, err := os.ReadFile(filepath.Join(store.Dir, "rom2-timed-autosave-1.sav"))
++	if err != nil {
++		t.Fatalf("mission 20 timed autosave: %v (%s)", err, app.HeadlessMessage())
++	}
++	cold := secondGameFront(t)
++	open, town, err := cold.RestoreOriginal(raw)
++	if err != nil || town {
++		t.Fatalf("cold mission restore: town=%v err=%v", town, err)
++	}
++	coldApp := cold.App("timed save reload")
++	coldApp.Layout(1024, 768)
++	if err := coldApp.OpenMission(open); err != nil {
++		t.Fatal(err)
++	}
++	view := cold.live.view.SaveApplication()
++	if view.Groups == nil || !reflect.DeepEqual(view.Groups[1], []uint32{id}) {
++		t.Fatalf("restored group 1: %v, want actor %d", view.Groups, id)
++	}
++}
+diff --git a/pkg/sim/combat.go b/pkg/sim/combat.go
+index b220c0d2e17933ac1937a47d4bfb5453516346cd..c467581e9489b00cc83e6614b8c3d28f5d9d9f33 100644
+--- a/pkg/sim/combat.go
++++ b/pkg/sim/combat.go
+@@ -755,6 +755,16 @@ func (w *World) advanceAttack(i int, obs *castObs) {
+ 		}
+ 		_, weaponSpellEligible := w.weaponSpell(*e)
+ 		weaponSpellEligible = weaponSpellEligible && !structure
++		if !structure && !weaponSpellEligible && w.game.orders.attackReach == attackReachLive && skillMage(*e) {
++			if rule, ok := w.armedAttackSpell(*e); ok && rule.Damaging && autoCastable(rule) {
++				if e.CastWait != 0 || w.beginBookSpellOnce(i, e.AttackTarget, uint32(rule.ID)) {
++					return
++				}
++			}
++			if !w.strikeInReach(i, ti) {
++				return
++			}
++		}
+ 		e.startAction(w.tick, w.chargeTicks(*e)+relaxTicks(*e))
+ 		if !structure {
+ 			// The swing start ends the attacker's invisibility on the next
+diff --git a/pkg/sim/manualcast.go b/pkg/sim/manualcast.go
+index 78a5f6b704b42c361f9dfa9f6135a2504e3bde43..17c40083ef08c444d9aeca3f94977c4b207d17ee 100644
+--- a/pkg/sim/manualcast.go
++++ b/pkg/sim/manualcast.go
+@@ -13,6 +13,9 @@ func (w *World) manualCastRefusal(c Command) string {
+ 	if c.Kind != KindCast && c.Kind != KindCastAt {
+ 		return "not a manual cast"
+ 	}
++	if w.spellRow().manualRecovery && w.orderStateAt(i).recoveryWaiting() {
++		return "caster recovering"
++	}
+ 	return w.castRefusal(manualRequestOf(i, c), false)
+ }
+ 
+diff --git a/pkg/sim/manualcastmana_test.go b/pkg/sim/manualcastmana_test.go
+index c7e56c4029463f37b840c2310091bacc5b78f49f..70ae17d97c3356f8f899f071d1383b8e46b4ff95 100644
+--- a/pkg/sim/manualcastmana_test.go
++++ b/pkg/sim/manualcastmana_test.go
+@@ -106,3 +106,64 @@ func TestAttackOrderDuringAPaidWindUpLetsTheCastRelease(t *testing.T) {
+ 		t.Fatalf("the cast did not release once: mana %d", w.entities[0].Mana)
+ 	}
+ }
++
++func TestSecondGameManualCastWaitsForRecovery(t *testing.T) {
++	w := replacementManaWorld(t)
++	setTestGame(w, true)
++	w.entities[0].CastWait = 12
++	cmd := spCast(1, 2, 1)
++	for range 11 {
++		Step(w, []Command{cmd})
++		if len(w.bookCasts) != 0 || w.entities[0].Mana != 100 {
++			t.Fatal("manual click bypassed recovery")
++		}
++	}
++	for i := 0; i < 10 && len(w.bookCasts) == 0; i++ {
++		Step(w, []Command{cmd})
++	}
++	if len(w.bookCasts) == 0 {
++		t.Fatal("casting did not resume after recovery")
++	}
++}
++
++func TestSecondGameAttackOrderUsesArmedBookSpell(t *testing.T) {
++	w := replacementManaWorld(t)
++	setTestGame(w, true)
++	caster := &w.entities[0]
++	caster.NativeClass = NativeClass{Present: true}
++	caster.AutoSpell = 1
++	caster.Reach = 1
++	w.attachAttack(0, 2, AttackTargetUnit, true)
++	for range 100 {
++		Step(w, nil)
++		if w.entities[0].Mana < 100 {
++			return
++		}
++	}
++	t.Fatal("attack order never cast the armed spell")
++}
++
++func TestSecondGameMoveOrderDisengagesStaffCaster(t *testing.T) {
++	w := replacementManaWorld(t)
++	setTestGame(w, true)
++	caster := &w.entities[0]
++	caster.NativeClass = NativeClass{Present: true}
++	caster.WeaponSpell, caster.WeaponSpellLevel = 1, 30
++	caster.Reach = 10
++	w.attachAttack(0, 2, AttackTargetUnit, true)
++	for i := 0; i < 80 && w.entities[0].AttackPhase != AttackCasting; i++ {
++		Step(w, nil)
++	}
++	if w.entities[0].AttackPhase != AttackCasting {
++		t.Fatal("fixture did not start a staff attack")
++	}
++	at := CellPoint{X: 1, Y: 7}
++	Step(w, []Command{GroupMoveTo(1, at, 1)})
++	for range 200 {
++		Step(w, nil)
++		if e := w.entities[0]; e.Y >= 5 && !e.HasAttackTarget {
++			return
++		}
++	}
++	t.Fatalf("move never replaced staff attack: phase %v, target %v, cell %v,%v", w.entities[0].AttackPhase, w.entities[0].HasAttackTarget, w.entities[0].X, w.entities[0].Y)
++}
+diff --git a/pkg/sim/spell.go b/pkg/sim/spell.go
+index 29f5c98d0327fc9a11619f7e7c6b0f3129242cbc..b7b82206123917954f7e3d5b185d2c47b96b4300 100644
+--- a/pkg/sim/spell.go
++++ b/pkg/sim/spell.go
+@@ -2603,14 +2603,21 @@ func (w *World) supportAllowed(ci int) bool {
+ // (R2-ENGINE-397).
+ func (w *World) attackRange(ci int) int64 {
+ 	e := w.entities[ci]
+-	if id := uint32(e.AutoSpell); id != 0 && knowsSpell(e, id) && w.AutoCastLevelOfSpell(e.AutoSpell) == 0 {
+-		if rule, ok := w.bookSpell(e, id); ok && e.Mana >= int32(rule.ManaCost) {
+-			return w.castReachOf(e, rule)
+-		}
++	if rule, ok := w.armedAttackSpell(e); ok {
++		return w.castReachOf(e, rule)
+ 	}
+ 	return int64(e.Reach)
+ }
+ 
++func (w *World) armedAttackSpell(e Entity) (SpellRule, bool) {
++	id := uint32(e.AutoSpell)
++	if id == 0 || !knowsSpell(e, id) || w.AutoCastLevelOfSpell(e.AutoSpell) != 0 {
++		return SpellRule{}, false
++	}
++	rule, ok := w.bookSpell(e, id)
++	return rule, ok && e.Mana >= int32(rule.ManaCost)
++}
++
+ // castReachOf is the cast reach of rule for caster e at e's own power.
+ func (w *World) castReachOf(e Entity, rule SpellRule) int64 {
+ 	var level int32
+diff --git a/pkg/sim/spellrow.go b/pkg/sim/spellrow.go
+index fe1b36eb87574269e6d3b0ecedba718362e13102..e86c9355b11ad42f14e7d35ebb32ef27dc7e93da 100644
+--- a/pkg/sim/spellrow.go
++++ b/pkg/sim/spellrow.go
+@@ -20,7 +20,8 @@ type spellRow struct {
+ 	// poison scales Poison Cloud's point magnitude.
+ 	poison func(mag, power int32) int32
+ 	// armRows: the arm table's second-game rows apply.
+-	armRows bool
++	armRows        bool
++	manualRecovery bool
+ }
+ 
+ // drainBody holds how a game rolls Drain Life's amount and credits the kill.
+@@ -71,10 +72,11 @@ func init() {
+ 			heal: func(w *World, base, spread int64) int64 {
+ 				return base + 1 + int64(w.rng.uniform(secondDrawSpan(spread)))
+ 			},
+-			columns:      SpellColumnDamage,
+-			wholeColumns: true,
+-			poison:       func(mag, power int32) int32 { return poisonMagnitude(mag, power, 45) },
+-			armRows:      true,
++			columns:        SpellColumnDamage,
++			wholeColumns:   true,
++			poison:         func(mag, power int32) int32 { return poisonMagnitude(mag, power, 45) },
++			armRows:        true,
++			manualRecovery: true,
+ 		},
+ 	}
+ }
 diff --git a/pkg/ui/ambientdev.go b/pkg/ui/ambientdev.go
-index 5fa04aae..18491543 100644
+index 5fa04aae111047c0798cf2392949ca454f2ac31b..18491543273134e2cd31bc3690cd9756bb54dc4f 100644
 --- a/pkg/ui/ambientdev.go
 +++ b/pkg/ui/ambientdev.go
 @@ -98,10 +98,16 @@ func (d *ambientDevice) startLoopLocked(kind AmbientLoop, sample audio.Sample, p
@@ -24,10 +312,20 @@ index 5fa04aae..18491543 100644
  	player := newDevicePlayer(raw)
  	duration := time.Duration(len(sample.PCM)) * time.Second / time.Duration(sample.Rate)
 diff --git a/pkg/ui/app.go b/pkg/ui/app.go
-index ba90e6ea..48cf0c4a 100644
+index a6c1bd627dceb3d9e065aea0ac7caab2fd6931cf..9c506d9b042287f6a7e57b313160efd59d1ac952 100644
 --- a/pkg/ui/app.go
 +++ b/pkg/ui/app.go
-@@ -676,6 +676,8 @@ type App struct {
+@@ -581,6 +581,9 @@ func readAppInput(keys missionKeyAction, player *PlayerMissionKeys) appInput {
+ 		// reading Viewer.Input already gives Shift (readInput, viewer.go).
+ 		ShiftHeld: dev.Shift,
+ 	}
++	if dev.primaryTouchEdge {
++		in.PrimaryPressed, in.PrimaryReleased = dev.PrimaryDown, !dev.PrimaryDown
++	}
+ 	in.layout = player
+ 	in.readMissionKeyRows(keys, inpututil.IsKeyJustPressed, heldkey.Pressed, dev.Ctrl)
+ 	in.Enter, in.WindowToggle = splitAltEnter(dev.Alt, in.Enter)
+@@ -676,6 +679,8 @@ type App struct {
  	media                  mediaUI
  	cutsceneError          error
  	cutsceneCanvas         *ebiten.Image
@@ -36,7 +334,18 @@ index ba90e6ea..48cf0c4a 100644
  	cutsceneQueue          []string
  	cutsceneName           string
  	cutsceneDrain          bool
-@@ -4002,6 +4004,12 @@ func (a *App) composeScreen() (*image.RGBA, error) {
+@@ -1722,7 +1727,9 @@ func (a *App) step(in appInput, now time.Time) (exit bool) {
+ 			if in.FPS {
+ 				v.ToggleFPS()
+ 			}
+-			v.quickSpellLabels = missionShortcutMarks(a.activeMissionKeys(), a.player.keys)
++			v.commandKeyProfile = a.activeMissionKeys()
++			v.commandKeys = &a.player.keys
++			v.quickSpellLabels = missionShortcutMarks(v.commandKeyProfile, a.player.keys)
+ 			if !quickBlocked {
+ 				for slot, pressed := range in.QuickSpell {
+ 					if in.BindItem[slot] {
+@@ -4034,6 +4041,12 @@ func (a *App) composeScreen() (*image.RGBA, error) {
  // uniformly. Mission screens alone expand their mission logical frame.
  func (a *App) Draw(screen *ebiten.Image) {
  	defer a.captureScreenshot(screen)
@@ -49,7 +358,7 @@ index ba90e6ea..48cf0c4a 100644
  	if a.cutscene != nil {
  		a.drawCutscene(screen)
  		return
-@@ -4738,8 +4746,9 @@ func overlayTownDialogueWithPolicy(pix *image.RGBA, t TownScreen, state *dialogu
+@@ -4770,8 +4783,9 @@ func overlayTownDialogueWithPolicy(pix *image.RGBA, t TownScreen, state *dialogu
  	if !open || dialogue == nil {
  		return
  	}
@@ -61,7 +370,7 @@ index ba90e6ea..48cf0c4a 100644
  	remapCaptured(text.Captured()[:start], remap.rect, remap.table, remap.shows)
  	ox, oy := dialogueOrigin(dialogue)
  	art, body := townDialogueFrame(t)
-@@ -4784,6 +4793,11 @@ func ComposeTownScreenFrame(t TownScreen, msg string, animationFrame int) (*imag
+@@ -4816,6 +4830,11 @@ func ComposeTownScreenFrame(t TownScreen, msg string, animationFrame int) (*imag
  
  func (a *App) drawTown() {
  	a.hasMenu = false // the canvas no longer holds a composed menu frame
@@ -73,7 +382,7 @@ index ba90e6ea..48cf0c4a 100644
  	a.fillCanvas(pickerBackground)
  
  	wideDialogueCapture := markCapture()
-@@ -4803,7 +4817,27 @@ func (a *App) drawTown() {
+@@ -4835,7 +4854,27 @@ func (a *App) drawTown() {
  	// always an upload of a composed picture.
  	if err == nil {
  		a.writeCanvas(pix)
@@ -103,7 +412,7 @@ index ba90e6ea..48cf0c4a 100644
  // SetTown installs the town screen the front-end shows between missions, and
 diff --git a/pkg/ui/browseraudio_js.go b/pkg/ui/browseraudio_js.go
 new file mode 100644
-index 00000000..80ec8bda
+index 0000000000000000000000000000000000000000..80ec8bdaf345eee962506fda08c7f6579d2a2aaf
 --- /dev/null
 +++ b/pkg/ui/browseraudio_js.go
 @@ -0,0 +1,122 @@
@@ -231,7 +540,7 @@ index 00000000..80ec8bda
 +}
 diff --git a/pkg/ui/browserdialogue.go b/pkg/ui/browserdialogue.go
 new file mode 100644
-index 00000000..6cb27018
+index 0000000000000000000000000000000000000000..6cb2701850b87acd7c47f319cf895caad506482f
 --- /dev/null
 +++ b/pkg/ui/browserdialogue.go
 @@ -0,0 +1,38 @@
@@ -275,10 +584,10 @@ index 00000000..6cb27018
 +}
 diff --git a/pkg/ui/browserlayout.go b/pkg/ui/browserlayout.go
 new file mode 100644
-index 00000000..f982b270
+index 0000000000000000000000000000000000000000..4e40b37bb3c2d8011757de8d6cdaf65d50cf0877
 --- /dev/null
 +++ b/pkg/ui/browserlayout.go
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +package ui
 +
 +import (
@@ -313,14 +622,17 @@ index 00000000..f982b270
 +}
 +
 +var browserPointerLayout = func(float64, float64) {}
-+var gameCursorPosition = ebiten.CursorPosition
++var gamePointerInput = func() (int, int, bool, bool) {
++	x, y := ebiten.CursorPosition()
++	return x, y, ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft), false
++}
 +var browserDialogueCursor = func(*image.RGBA, image.Point, float64) bool { return false }
 diff --git a/pkg/ui/browserpointer_js.go b/pkg/ui/browserpointer_js.go
 new file mode 100644
-index 00000000..018377c4
+index 0000000000000000000000000000000000000000..0a7b87d70bf8420051b19dc6b754330aab6a3a70
 --- /dev/null
 +++ b/pkg/ui/browserpointer_js.go
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,50 @@
 +package ui
 +
 +import (
@@ -341,11 +653,16 @@ index 00000000..018377c4
 +	browserPointerLayout = func(w, h float64) {
 +		pointer.Call("layout", w, h)
 +	}
-+	gameCursorPosition = func() (int, int) {
-+		if point := pointer.Call("position"); point.Truthy() {
-+			return point.Index(0).Int(), point.Index(1).Int()
++	gamePointerInput = func() (int, int, bool, bool) {
++		if touch := pointer.Call("sampleTouch"); touch.Truthy() {
++			return touch.Index(0).Int(), touch.Index(1).Int(), touch.Index(2).Bool(), touch.Index(3).Truthy()
 +		}
-+		return ebiten.CursorPosition()
++		primary := ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft)
++		if point := pointer.Call("position"); point.Truthy() {
++			return point.Index(0).Int(), point.Index(1).Int(), primary, false
++		}
++		x, y := ebiten.CursorPosition()
++		return x, y, primary, false
 +	}
 +	var last *image.RGBA
 +	var src string
@@ -366,8 +683,47 @@ index 00000000..018377c4
 +		return pointer.Call("sprite", src, pic.Rect.Dx(), pic.Rect.Dy(), hot.X, hot.Y, scale).Bool()
 +	}
 +}
+diff --git a/pkg/ui/commandpanel.go b/pkg/ui/commandpanel.go
+index 11d716ba43746d9680e6e248217e65dbb2698c45..bc0b7f8bb48ed853ead7b14ad72162760232754c 100644
+--- a/pkg/ui/commandpanel.go
++++ b/pkg/ui/commandpanel.go
+@@ -3,6 +3,7 @@ package ui
+ import (
+ 	"image"
+ 	"image/draw"
++	"strings"
+ )
+ 
+ // The mission command panel (docs/1028-command-panel spec; contract B1-B5).
+@@ -319,7 +320,25 @@ func commandCellLabel(v *Viewer, cell commandPanelCell) string {
+ 	if cell < 0 || int(cell) >= len(v.words.Command) {
+ 		return ""
+ 	}
+-	return v.words.Command[cell]
++	label := v.words.Command[cell]
++	if v.commandKeys == nil {
++		return label
++	}
++	actions := [commandPanelCellCount]missionKeyAction{
++		missionKeyAttack, missionKeyMove, missionKeyGuard, missionKeyDefend,
++		missionKeyCast, missionKeyMarch, missionKeyStandGround, missionKeyRetreat,
++	}
++	if v.engineText != nil {
++		switch cell {
++		case commandCellGuard, commandCellDefend, commandCellSwarm:
++			label = v.engineText(v.words.Engine.Text("keys.action." + missionKeyActionNames[actions[cell]]))
++		}
++	}
++	label = strings.TrimSpace(strings.SplitN(label, "<", 2)[0])
++	if chord := missionKeyCaptions(v.commandKeyProfile, *v.commandKeys, missionKeySlot{action: actions[cell]}); chord != "" {
++		label += " <" + chord + ">"
++	}
++	return label
+ }
+ 
+ func commandTooltipLabel(v *Viewer, cell commandPanelCell) string {
 diff --git a/pkg/ui/cutscene.go b/pkg/ui/cutscene.go
-index cf10f77e..55648605 100644
+index cf10f77e2eb3e02c2642962ce8bf06d0b051afe2..55648605b3e7edb316856ebc3ca4bd24f9bf1529 100644
 --- a/pkg/ui/cutscene.go
 +++ b/pkg/ui/cutscene.go
 @@ -5,6 +5,7 @@ import (
@@ -466,7 +822,7 @@ index cf10f77e..55648605 100644
  		a.haltCutsceneAudio()
  	}
 diff --git a/pkg/ui/cutsceneaudio.go b/pkg/ui/cutsceneaudio.go
-index ec6c0573..88529bf4 100644
+index ec6c0573b308c129370cceaadd9e6d0ca2f7db68..88529bf46e6e1afd4ac57e11fc102004dd108f6a 100644
 --- a/pkg/ui/cutsceneaudio.go
 +++ b/pkg/ui/cutsceneaudio.go
 @@ -56,7 +56,15 @@ func (a *App) pumpCutsceneAudio() {
@@ -487,7 +843,7 @@ index ec6c0573..88529bf4 100644
  			// device with no clock, or one whose session did not open, leaves
  			// the timer wait in charge.
 diff --git a/pkg/ui/cutsceneaudiodev.go b/pkg/ui/cutsceneaudiodev.go
-index b097eba3..1c6b007c 100644
+index b097eba3130aa579cd90a43ed51a598e32553b31..1c6b007cd90e4181375204e755b12113cbeb2cfe 100644
 --- a/pkg/ui/cutsceneaudiodev.go
 +++ b/pkg/ui/cutsceneaudiodev.go
 @@ -18,6 +18,11 @@ func OpenCutsceneAudio(st audio.Settings) (CutsceneAudioDevice, error) {
@@ -503,7 +859,7 @@ index b097eba3..1c6b007c 100644
  		raw, err := d.ctx.NewPlayer(src)
  		if err != nil {
 diff --git a/pkg/ui/deliverydev.go b/pkg/ui/deliverydev.go
-index 01024cf5..8c0a7991 100644
+index 01024cf591e58f7a7835260db7050a1f4bc14926..8c0a7991628cb825790103666b0888263f388425 100644
 --- a/pkg/ui/deliverydev.go
 +++ b/pkg/ui/deliverydev.go
 @@ -437,6 +437,9 @@ func (b *deliveryBuffer) Move(placement audio.Placement) {
@@ -527,7 +883,7 @@ index 01024cf5..8c0a7991 100644
  	b.mu.Unlock()
  }
 diff --git a/pkg/ui/deviceoutput.go b/pkg/ui/deviceoutput.go
-index 413228ea..c76bb9b6 100644
+index 413228ea1c35fa2f2091a221abf322300bb1b43e..c76bb9b665a3bf1d1a9ce8cd889450015ecce70b 100644
 --- a/pkg/ui/deviceoutput.go
 +++ b/pkg/ui/deviceoutput.go
 @@ -10,6 +10,7 @@ import (
@@ -558,7 +914,7 @@ index 413228ea..c76bb9b6 100644
  // Ebitengine player does; the device player is released once unreachable.
  func (p *devicePlayer) Close() error {
 diff --git a/pkg/ui/framelog.go b/pkg/ui/framelog.go
-index 85195fa9..82ddb483 100644
+index 85195fa98ab9911d240ea8d68338eddf020bc0c9..82ddb4837b33d81fca493bbb5a1a61fde66f52b0 100644
 --- a/pkg/ui/framelog.go
 +++ b/pkg/ui/framelog.go
 @@ -91,7 +91,7 @@ func (l *frameLog) flush(now time.Time) {
@@ -586,7 +942,7 @@ index 85195fa9..82ddb483 100644
  	return ebiten.RunGame(g)
  }
 diff --git a/pkg/ui/framesmoothing.go b/pkg/ui/framesmoothing.go
-index ada70be8..acb8595d 100644
+index ada70be87d84264286c56d5ddd18c42fb55488f4..acb8595d6947100023d04dff9221142e7512463b 100644
 --- a/pkg/ui/framesmoothing.go
 +++ b/pkg/ui/framesmoothing.go
 @@ -2,6 +2,7 @@ package ui
@@ -614,7 +970,7 @@ index ada70be8..acb8595d 100644
  	case scaleNone:
  	case scaleNearest:
 diff --git a/pkg/ui/missiontextsmoothing.go b/pkg/ui/missiontextsmoothing.go
-index c4d2b213..05a77828 100644
+index c4d2b213570aa3448a837b7b0582c44ebb0c5c6a..05a77828597bddb10e4607c9d5e7ac8ffa8d1211 100644
 --- a/pkg/ui/missiontextsmoothing.go
 +++ b/pkg/ui/missiontextsmoothing.go
 @@ -1,5 +1,7 @@
@@ -633,7 +989,7 @@ index c4d2b213..05a77828 100644
 +	v.textSmoothingEnabled = enabled && runtime.GOOS != "js"
  }
 diff --git a/pkg/ui/music.go b/pkg/ui/music.go
-index 68d2a60d..1c285ce7 100644
+index 96aa53b83f45050f1cf7b8f7e5414cf53fefb60c..4f11a2ac0c856c11c5629d65ae30f522d4a273c7 100644
 --- a/pkg/ui/music.go
 +++ b/pkg/ui/music.go
 @@ -2,6 +2,7 @@ package ui
@@ -655,8 +1011,72 @@ index 68d2a60d..1c285ce7 100644
  	a.syncMusic()
  }
  
+diff --git a/pkg/ui/saveapplication.go b/pkg/ui/saveapplication.go
+index dc8284281e5d6c788f237bb1197c69fe42e84fbe..c159a78f920400f237d4caf3f1263032b3088fa5 100644
+--- a/pkg/ui/saveapplication.go
++++ b/pkg/ui/saveapplication.go
+@@ -15,6 +15,7 @@ import (
+ // zoom; the original SAV writer must separately admit their integer-cell form.
+ type SaveApplicationState struct {
+ 	Selection []uint32
++	Groups    *[10][]uint32
+ 	// Structures are the selected structure IDs. The viewer holds at most one,
+ 	// and only while no actor is selected (selectedStructure).
+ 	Structures                   []uint32
+@@ -46,6 +47,15 @@ func (v *Viewer) SaveApplication() SaveApplicationState {
+ 		ShowHealth: v.HealthBarsShown(), FlyingHP: v.numeralsOn(), TimeFlow: v.TimeFlow(),
+ 		PressedSpell: v.selectedSpell, PeriodUS: v.anim.Period(), Unpaced: v.unpaced, PlayerPaused: v.playerPaused,
+ 	}
++	var groups [10][]uint32
++	for i, group := range v.groups {
++		for _, id := range group {
++			if ownedCandidate(v.entities, id, v.localOwner) {
++				groups[i] = append(groups[i], id)
++				s.Groups = &groups
++			}
++		}
++	}
+ 	if ref, ok := v.selectedStructure(); ok {
+ 		s.Structures = []uint32{ref.ID}
+ 	}
+@@ -71,6 +81,18 @@ func ValidateSaveApplication(s SaveApplicationState) error {
+ 			return fmt.Errorf("saved application structure selection is not a unique ascending list")
+ 		}
+ 	}
++	if s.Groups != nil {
++		for _, group := range s.Groups {
++			if len(group) > 1<<16 {
++				return fmt.Errorf("saved control group exceeds 65536 actors")
++			}
++			for i, id := range group {
++				if i > 0 && id <= group[i-1] {
++					return fmt.Errorf("saved control group is not a unique ascending actor list")
++				}
++			}
++		}
++	}
+ 	for _, x := range []float64{s.ViewX, s.ViewY, s.Zoom} {
+ 		if math.IsNaN(x) || math.IsInf(x, 0) {
+ 			return fmt.Errorf("saved application camera is not finite")
+@@ -110,6 +132,16 @@ func (v *Viewer) RestoreSaveApplication(s SaveApplicationState) error {
+ 		}
+ 	}
+ 	v.sel = slices.Clone(s.Selection)
++	for i := range v.groups {
++		v.groups[i] = nil
++		if s.Groups != nil {
++			for _, id := range s.Groups[i] {
++				if ownedCandidate(v.entities, id, v.localOwner) {
++					v.groups[i] = append(v.groups[i], id)
++				}
++			}
++		}
++	}
+ 	// One saved structure becomes the selected structure when no actor is
+ 	// selected and a plain click could select it; otherwise none is.
+ 	v.selStructure = InspectionSubject{}
 diff --git a/pkg/ui/shroud.go b/pkg/ui/shroud.go
-index e93029ca..7df3bb1f 100644
+index e93029ca7d063d64e06b6964d177bb5c0f5c0eb4..7df3bb1f6eb560ea4ec08584dc846fa93916329f 100644
 --- a/pkg/ui/shroud.go
 +++ b/pkg/ui/shroud.go
 @@ -1,8 +1,10 @@
@@ -756,7 +1176,7 @@ index e93029ca..7df3bb1f 100644
 +	return verts
 +}
 diff --git a/pkg/ui/sounddev.go b/pkg/ui/sounddev.go
-index 9c2bc747..f7ca5d9f 100644
+index 9c2bc74783d0062438f9e109d350e8b79947d93b..f7ca5d9f78ae47b6f30368e4ee1fe5a11ee5087a 100644
 --- a/pkg/ui/sounddev.go
 +++ b/pkg/ui/sounddev.go
 @@ -16,6 +16,7 @@ var (
@@ -782,7 +1202,7 @@ index 9c2bc747..f7ca5d9f 100644
  	if audioContextErr != nil {
  		return nil, audioContextErr
 diff --git a/pkg/ui/towntalk.go b/pkg/ui/towntalk.go
-index 61b39825..10f9e9d1 100644
+index 61b398255fb4377eca09a097ea9620ee8402ac0d..10f9e9d1ed4591a0dc354359aaf2dfb113b89ac1 100644
 --- a/pkg/ui/towntalk.go
 +++ b/pkg/ui/towntalk.go
 @@ -52,8 +52,20 @@ type TownTalkView struct {
@@ -839,7 +1259,7 @@ index 61b39825..10f9e9d1 100644
  // Frame is the window's frame art and its body rectangle.
 diff --git a/pkg/ui/towntalk_cache_test.go b/pkg/ui/towntalk_cache_test.go
 new file mode 100644
-index 00000000..80651c2e
+index 0000000000000000000000000000000000000000..80651c2e0454eb730c9a7ed90f6635d1665336f3
 --- /dev/null
 +++ b/pkg/ui/towntalk_cache_test.go
 @@ -0,0 +1,39 @@
@@ -883,7 +1303,7 @@ index 00000000..80651c2e
 +	}
 +}
 diff --git a/pkg/ui/viewer.go b/pkg/ui/viewer.go
-index efca0c0e..d91ff0ca 100644
+index 308e10c2ab24ddb162604230faa3362ef46a16cd..2e663d94bfa30a04a4e0e9178ae84ff7849f53b5 100644
 --- a/pkg/ui/viewer.go
 +++ b/pkg/ui/viewer.go
 @@ -847,6 +847,8 @@ type Viewer struct {
@@ -895,16 +1315,89 @@ index efca0c0e..d91ff0ca 100644
  	failureLoadCheck     func() bool
  	noticeBackdrop       color.RGBA
  	noticeBackdropCustom bool
-@@ -2814,7 +2816,7 @@ type Input struct {
+@@ -1103,20 +1105,22 @@ type Viewer struct {
+ 	gold    goldState
+ 	goldImg *ebiten.Image
+ 
+-	spellbook        []SpellEntry
+-	spellbookOwner   uint32
+-	spellbookHeld    bool // a unit is selected; entity id 0 is a real owner
+-	selectedSpell    uint32
+-	spellTakesBody   func(id uint32) bool
+-	spellbookFixed   bool           // the installed catalog in book positions, rather than a custom compact book
+-	bookPositions    int            // the map's book positions; 0 or 24 is the installed 12 columns
+-	armedCast                       // the armed Cast spell and the armed scroll, one home
+-	spellNeedsBook   bool           // book-chosen: live only while the book is shown
+-	castOnce         bool           // armed by C or the Cast cell over a closed book: one cast, then the book closes
+-	quickSpells      *ShortcutSlots // session-owned; never retained by an actor
+-	quickSpellLabels []string
+-	itemCastSink     MapItemCast
+-	castNeedsSight   bool // SetCastNeedsSight: a cast takes only ground in current sight
++	spellbook         []SpellEntry
++	spellbookOwner    uint32
++	spellbookHeld     bool // a unit is selected; entity id 0 is a real owner
++	selectedSpell     uint32
++	spellTakesBody    func(id uint32) bool
++	spellbookFixed    bool           // the installed catalog in book positions, rather than a custom compact book
++	bookPositions     int            // the map's book positions; 0 or 24 is the installed 12 columns
++	armedCast                        // the armed Cast spell and the armed scroll, one home
++	spellNeedsBook    bool           // book-chosen: live only while the book is shown
++	castOnce          bool           // armed by C or the Cast cell over a closed book: one cast, then the book closes
++	quickSpells       *ShortcutSlots // session-owned; never retained by an actor
++	quickSpellLabels  []string
++	commandKeyProfile missionKeyAction
++	commandKeys       *PlayerMissionKeys
++	itemCastSink      MapItemCast
++	castNeedsSight    bool // SetCastNeedsSight: a cast takes only ground in current sight
+ 
+ 	// autocastSink is SetAutocastSink's own value (spellbook.go): where the
+ 	// autocast toggle leaves this package, nil for a viewer never given one.
+@@ -2797,6 +2801,7 @@ func (v *Viewer) applyStartView() {
+ // did before this field existed — which is what leaves every shipped drag
+ // case in this package's suite driving the unmodified gesture, unedited.
+ type Input struct {
++	primaryTouchEdge                  bool
+ 	Unfocused                         bool
+ 	PanLeft, PanRight, PanUp, PanDown bool
+ 	CursorX, CursorY                  int
+@@ -2815,7 +2820,7 @@ type Input struct {
  // readInput samples this tick's viewer input from the engine; the front-end
  // input takes its cursor, focus and modifiers from it.
  func readInput() Input {
 -	cx, cy := ebiten.CursorPosition()
-+	cx, cy := gameCursorPosition()
++	cx, cy, primary, touchEdge := gamePointerInput()
  	_, wy := ebiten.Wheel()
  	// THE FOUR LETTER KEYS ARE GONE (docs/1028-command-panel contract B4;
  	// `DIV-233`): the camera keeps only the arrows, freeing A, D, W and S for
-@@ -3317,9 +3319,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
+@@ -2825,16 +2830,17 @@ func readInput() Input {
+ 	// unconditional in panIntent below — so a player with no arrow keys is
+ 	// not stranded.
+ 	return Input{
+-		Unfocused:   !ebiten.IsFocused(),
+-		PanLeft:     ebiten.IsKeyPressed(ebiten.KeyLeft),
+-		PanRight:    ebiten.IsKeyPressed(ebiten.KeyRight),
+-		PanUp:       ebiten.IsKeyPressed(ebiten.KeyUp),
+-		PanDown:     ebiten.IsKeyPressed(ebiten.KeyDown),
+-		CursorX:     cx,
+-		CursorY:     cy,
+-		WheelY:      wy,
+-		PrimaryDown: ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft),
+-		Shift:       heldkey.Pressed(ebiten.KeyShiftLeft) || heldkey.Pressed(ebiten.KeyShiftRight),
++		Unfocused:        !ebiten.IsFocused(),
++		PanLeft:          ebiten.IsKeyPressed(ebiten.KeyLeft),
++		PanRight:         ebiten.IsKeyPressed(ebiten.KeyRight),
++		PanUp:            ebiten.IsKeyPressed(ebiten.KeyUp),
++		PanDown:          ebiten.IsKeyPressed(ebiten.KeyDown),
++		CursorX:          cx,
++		CursorY:          cy,
++		WheelY:           wy,
++		PrimaryDown:      primary,
++		primaryTouchEdge: touchEdge,
++		Shift:            heldkey.Pressed(ebiten.KeyShiftLeft) || heldkey.Pressed(ebiten.KeyShiftRight),
+ 		// THE SECONDARY LEVEL AND THE TWO MISSION MODIFIERS. EITHER key of each
+ 		// pair, the two being one modifier and not two — the same reading Shift
+ 		// above already has.
+@@ -3318,9 +3324,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
  	// world pixel is composed.
  	v.syncMapViewport()
  	ensureLayerImage(&v.canvas, image.Pt(v.frameW, v.frameH))
@@ -918,7 +1411,7 @@ index efca0c0e..d91ff0ca 100644
  	v.canvasLog.reset(v.canvas.Bounds())
  	if v.textSmoothingEnabled {
  		// Method C captures the character panel, mission card, hover tooltip
-@@ -3327,7 +3332,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
+@@ -3328,7 +3337,12 @@ func (v *Viewer) Draw(screen *ebiten.Image) {
  		text.ResetCapture()
  	}
  	v.windowMap = windowMap{deferred: !v.canvasRemapsMap()}
@@ -932,7 +1425,7 @@ index efca0c0e..d91ff0ca 100644
  	placed := v.windowMap
  	v.windowMap = windowMap{}
  	v.canvasLog.end()
-@@ -3864,6 +3874,13 @@ var blitPointerLayer = func(dst, img *ebiten.Image, op *ebiten.DrawImageOptions,
+@@ -3865,6 +3879,13 @@ var blitPointerLayer = func(dst, img *ebiten.Image, op *ebiten.DrawImageOptions,
  }
  
  func (v *Viewer) drawPointer(dst *ebiten.Image, scale, originX, originY float64) {
@@ -946,7 +1439,7 @@ index efca0c0e..d91ff0ca 100644
  	finalFrameFilter = v.canvasFilter()
  	place := func(at image.Point) (float64, float64) {
  		return originX + float64(at.X)*scale, originY + float64(at.Y)*scale
-@@ -4318,10 +4335,15 @@ func (v *Viewer) paintNotice(screen *ebiten.Image) {
+@@ -4319,10 +4340,15 @@ func (v *Viewer) paintNotice(screen *ebiten.Image) {
  	}
  	l := v.noticeLayout()
  	row := l.styleRow()
@@ -964,7 +1457,7 @@ index efca0c0e..d91ff0ca 100644
  		uploadLayerImage(&v.noticeImg, pic)
  		v.noticeFresh = false
 diff --git a/pkg/video/player.go b/pkg/video/player.go
-index 5df7b560..d72a5929 100644
+index 5df7b560d08aa08336ad2adbd6d3a41c1b8f0e04..d72a5929ceaa8e7435a020613b2099acfadfb79d 100644
 --- a/pkg/video/player.go
 +++ b/pkg/video/player.go
 @@ -46,7 +46,15 @@ type Player struct {
@@ -985,7 +1478,7 @@ index 5df7b560..d72a5929 100644
  
  func NewPlayer(input io.ReadCloser) *Player {
 diff --git a/pkg/video/smackerdecode.go b/pkg/video/smackerdecode.go
-index 1b31d693..2e2991b7 100644
+index 1b31d6930e7e5c2c7d86561c724a525aa59d8ba8..2e2991b7e3eaa79c397cc7d36a6f22c637f0e892 100644
 --- a/pkg/video/smackerdecode.go
 +++ b/pkg/video/smackerdecode.go
 @@ -3,6 +3,7 @@ package video
@@ -1045,3 +1538,39 @@ index 1b31d693..2e2991b7 100644
  // frameSource is the part of a decoder the stream writer uses.
  type frameSource interface {
  	IntervalUnits() uint32
+diff --git a/pkg/words/testdata/replaced.tsv b/pkg/words/testdata/replaced.tsv
+index 954e853da480990f73c2373e42a38261e2e7ea97..1b50b69187c728db3dbafa8728c26ca20c707e22 100644
+--- a/pkg/words/testdata/replaced.tsv
++++ b/pkg/words/testdata/replaced.tsv
+@@ -326,10 +326,10 @@ ru	keys.not_saved	"Клавиши не сохранены: "
+ ru	keys.action.patrol	"Патруль"
+ ru	keys.action.grab	"Взять"
+ ru	keys.action.pickup	"Подобрать"
+-ru	keys.action.guard	"Охранять"
+-ru	keys.action.defend	"Защищаться"
++ru	keys.action.guard	"Охранять позицию"
++ru	keys.action.defend	"Защищать союзника"
+ ru	keys.action.cast	"Колдовать"
+-ru	keys.action.march	"Марш"
++ru	keys.action.march	"Движение с атакой"
+ ru	keys.action.stand-ground	"Стоять на месте"
+ ru	keys.action.retreat	"Отступить"
+ ru	keys.action.move	"Идти"
+diff --git a/pkg/words/text/ru/strings.toml b/pkg/words/text/ru/strings.toml
+index 00a9d1f3af217c4803a0f64b9648f89538ce1c5b..8fc5b21c32c6c715eba60cfd2b303acbfdfb01fd 100644
+--- a/pkg/words/text/ru/strings.toml
++++ b/pkg/words/text/ru/strings.toml
+@@ -238,10 +238,10 @@
+ "keys.action.patrol" = "Патруль"
+ "keys.action.grab" = "Взять"
+ "keys.action.pickup" = "Подобрать"
+-"keys.action.guard" = "Охранять"
+-"keys.action.defend" = "Защищаться"
++"keys.action.guard" = "Охранять позицию"
++"keys.action.defend" = "Защищать союзника"
+ "keys.action.cast" = "Колдовать"
+-"keys.action.march" = "Марш"
++"keys.action.march" = "Движение с атакой"
+ "keys.action.stand-ground" = "Стоять на месте"
+ "keys.action.retreat" = "Отступить"
+ "keys.action.move" = "Идти"

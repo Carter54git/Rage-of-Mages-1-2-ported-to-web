@@ -156,4 +156,4 @@ footer a:hover { color: #f3c28f; }
 button:disabled, select:disabled { opacity: .6; cursor: wait; }
 progress { width: min(100%, 30rem); accent-color: #a74727; }
 body.running { overflow: hidden; background: #000; display: block; }
-body.running canvas { position: fixed; inset: 0; margin: auto; }
+body.running canvas { position: fixed; inset: 0; margin: auto; touch-action: none; }

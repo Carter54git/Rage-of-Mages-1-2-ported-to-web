@@ -3,6 +3,7 @@ let height = 0;
 let canvas;
 let updateSprite;
 let sprite;
+let sampleTouch;
 const point = [0, 0];
 const clamp = (value, size) => Math.min(size - 1, Math.max(0, value));
 
@@ -15,6 +16,9 @@ globalThis.againromPointer = {
     height = h;
     point[0] = clamp(point[0], w);
     point[1] = clamp(point[1], h);
+  },
+  sampleTouch() {
+    return sampleTouch?.() ?? null;
   },
   position() {
     return canvas && document.pointerLockElement === canvas ? point : null;
@@ -67,6 +71,56 @@ export function attachPointerLock(target) {
     return true;
   };
 
+  let touchId = null;
+  let touchPoint = null;
+  const touchEdges = [];
+  let touchDown = false;
+  sampleTouch = () => {
+    const edge = touchEdges.shift();
+    if (edge) {
+      touchDown = edge[2];
+      return [...edge, true];
+    }
+    return touchDown ? touchPoint : null;
+  };
+  function localPoint(event, allowOutside) {
+    if (width <= 0 || height <= 0) return null;
+    const { scale, x, y } = placement();
+    if (!(scale > 0)) return null;
+    const px = (event.clientX - x) / scale;
+    const py = (event.clientY - y) / scale;
+    if (!allowOutside && (px < 0 || px >= width || py < 0 || py >= height)) return null;
+    return [clamp(px, width), clamp(py, height), true];
+  }
+  function finishTouch(event) {
+    if (touchId === null || (event && event.pointerId !== touchId)) return;
+    if (event?.type === "pointerup") touchPoint = localPoint(event, true) ?? touchPoint;
+    touchEdges.push([touchPoint[0], touchPoint[1], false]);
+    touchId = null;
+  }
+  target.addEventListener("pointerdown", event => {
+    if (event.pointerType === "mouse") return;
+    event.preventDefault();
+    if (touchId !== null || event.button !== 0) return;
+    const start = localPoint(event, false);
+    if (!start) return;
+    touchId = event.pointerId;
+    touchPoint = start;
+    touchEdges.push(start);
+    target.setPointerCapture(touchId);
+  }, options);
+  target.addEventListener("pointermove", event => {
+    if (event.pointerId === touchId) touchPoint = localPoint(event, true) ?? touchPoint;
+  }, options);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    target.addEventListener(type, finishTouch, options);
+  }
+  window.addEventListener("blur", () => {
+    touchId = null;
+    touchEdges.length = 0;
+    touchDown = false;
+  }, options);
+
   target.addEventListener("pointerdown", event => {
     if (event.pointerType !== "mouse" || event.button !== 0 || !target.requestPointerLock ||
         document.pointerLockElement || requesting || width <= 0 || height <= 0) return;
@@ -113,5 +167,6 @@ export function attachPointerLock(target) {
     updateSprite = undefined;
     sprite = undefined;
     canvas = undefined;
+    sampleTouch = undefined;
   };
 }

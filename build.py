@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 UPSTREAM = "https://github.com/againrom/againrom-engine.git"
-REVISION = "4298f31add49ec31e1273ee3759343109f988058"
+REVISION = "968bd7c142dbedef22380c3ace2bc494fa5b44bc"
 ROOT = Path(__file__).resolve().parent
 
 
